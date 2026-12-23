@@ -64,6 +64,8 @@ pub struct Settings {
     pub wave_size: f32,
     #[serde(default)]
     pub independent_zones: bool,
+    #[serde(default = "default_true")]
+    pub lightbar_enabled: bool,
     #[serde(default)]
     pub bar_color: Option<String>,
     /// Optional backend filter (e.g. "steelseries", "msi-3zone", "razer", "qmk-via", "openrgb", "sysfs")
@@ -120,6 +122,7 @@ impl Default for Settings {
             direction: default_direction(),
             wave_size: 0.5,
             independent_zones: false,
+            lightbar_enabled: true,
             bar_color: None,
             backend: None,
             openrgb_host: default_openrgb_host(),

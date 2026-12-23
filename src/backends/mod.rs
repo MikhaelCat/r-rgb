@@ -555,11 +555,22 @@ impl BackendManager {
     }
 
     pub fn apply_frame(&mut self, frame: &RgbFrame) -> io::Result<()> {
+        self.apply_frame_with_lightbar(frame, true)
+    }
+
+    pub fn apply_frame_with_lightbar(
+        &mut self,
+        frame: &RgbFrame,
+        lightbar_enabled: bool,
+    ) -> io::Result<()> {
         let lock = acquire_device_lock();
         let mut success = false;
         let mut last_err = None;
 
         for b in &mut self.backends {
+            if b.info().capabilities.is_lightbar && !lightbar_enabled {
+                continue;
+            }
             match b.apply_frame(frame) {
                 Ok(()) => success = true,
                 Err(e) => last_err = Some(e),

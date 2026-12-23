@@ -2,6 +2,13 @@
 
 All notable changes to `rrgb` are documented in this file.
 
+## [2.1.2] - 2026-12-24
+
+### Fixed
+- Eliminated keyboard lighting twitching/flickering when dragging Brightness, Speed, or Color controls by implementing true trailing-edge debounce (160ms quiet window) in the GUI hardware worker while keeping the live canvas preview instantaneous.
+- Fixed secondary lightbar & dragon logo freezing on a static color during animated effects: direct static Report `0x0C` is no longer sent after animated `0x0E` effect bindings, allowing the lightbar and logo to animate in sync with the keyboard.
+- Added dedicated `lightbar_enabled` setting, GUI ON/OFF toggle (`Lightbar & logo` / `Полоска и логотип`), live preview state, and CLI flag `--lightbar true|false` so the lightbar and dragon logo can be turned on or off independently across all modes (including audio visualizer and boot restore).
+
 ## [2.1.1] - 2026-12-24
 
 ### Fixed — All 50 Lighting Presets Audit

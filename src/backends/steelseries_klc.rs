@@ -194,7 +194,39 @@ impl SteelSeriesBackend {
         self.send_output(&refresh_packet())
     }
 
-    fn apply_alc(&mut self, scene: &Scene) -> io::Result<()> {
+    fn apply_alc(&mut self, scene: &Scene, settings: &Settings) -> io::Result<()> {
+        // Explicit off state: when master lighting OR lightbar/logo toggle is off,
+        // clear all effect slots, write static black via 0x0E AND 0x0C, and commit.
+        if !settings.enabled || !settings.lightbar_enabled {
+            for slot in 0..MAX_EFFECT_SLOTS as u8 {
+                self.send_feature(empty_effect_packet(slot))?;
+            }
+            let black_zones = [
+                (0u8, (0, 0, 0)),
+                (1u8, (0, 0, 0)),
+                (2u8, (0, 0, 0)),
+                (3u8, (0, 0, 0)),
+                (4u8, (0, 0, 0)),
+                (5u8, (0, 0, 0)),
+            ];
+            let mut black_keys = std::collections::HashMap::with_capacity(6);
+            for zid in 0..6u8 {
+                black_keys.insert(
+                    zid,
+                    Key {
+                        color: (0, 0, 0),
+                        mode: protocol::MODE_STATIC,
+                        ..Default::default()
+                    },
+                );
+            }
+            self.send_feature(protocol::alc_key_packet(&black_keys))?;
+            self.send_feature(protocol::alc_report_0c(&black_zones))?;
+            let _ = self.send_output(&refresh_packet());
+            return Ok(());
+        }
+
+        // Upload effect packets (0x0B) so the ALC MCU can animate in sync with the keyboard.
         for slot in 0..MAX_EFFECT_SLOTS as u8 {
             let packet = match scene.effects.get(&slot) {
                 Some(effect) => protocol::effect_packet(slot, effect)
@@ -238,27 +270,35 @@ impl SteelSeriesBackend {
             (5u8, resolve_zone_color(5, &[0x0B, 0x0A, 0x2C])),
         ];
 
-        // Report 0x0E: effect / static bindings for zones 0..=5
+        let is_static = settings.effect == "static" || scene.effects.is_empty();
+
+        // Report 0x0E: bind zones 0..=5 to either animated effect slot or static color.
         let mut alc_keys = std::collections::HashMap::with_capacity(6);
         for &(zid, col) in &alc_zones {
-            let entry = scene.keys.get(&zid).copied().unwrap_or(Key {
-                color: col,
-                mode: if scene.effects.is_empty() {
-                    protocol::MODE_STATIC
-                } else {
-                    protocol::MODE_EFFECT
-                },
-                effect: 0,
-                ..Default::default()
-            });
+            let entry = if is_static {
+                Key {
+                    color: col,
+                    mode: protocol::MODE_STATIC,
+                    ..Default::default()
+                }
+            } else {
+                scene.keys.get(&zid).copied().unwrap_or(Key {
+                    color: col,
+                    mode: protocol::MODE_EFFECT,
+                    effect: 0,
+                    ..Default::default()
+                })
+            };
             alc_keys.insert(zid, entry);
         }
-        let pkt_e = protocol::alc_key_packet(&alc_keys);
-        self.send_feature(pkt_e)?;
+        self.send_feature(protocol::alc_key_packet(&alc_keys))?;
 
-        // Report 0x0C: direct hardware RGB report for instant illumination post-boot
-        let pkt_c = protocol::alc_report_0c(&alc_zones);
-        self.send_feature(pkt_c)?;
+        // Send direct static Report 0x0C ONLY for static mode.
+        // On animated effects, sending 0x0C after 0x0E overrides the MCU animation engine
+        // and freezes the lightbar & dragon logo onto a static color!
+        if is_static {
+            self.send_feature(protocol::alc_report_0c(&alc_zones))?;
+        }
 
         let _ = self.send_output(&refresh_packet());
         Ok(())
@@ -303,9 +343,9 @@ impl RgbBackend for SteelSeriesBackend {
         &self.info
     }
 
-    fn apply_scene(&mut self, scene: &Scene, _settings: &Settings) -> io::Result<()> {
+    fn apply_scene(&mut self, scene: &Scene, settings: &Settings) -> io::Result<()> {
         if self.is_alc() {
-            self.apply_alc(scene)
+            self.apply_alc(scene, settings)
         } else {
             self.apply_klc(scene)
         }

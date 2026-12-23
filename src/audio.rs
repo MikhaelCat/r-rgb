@@ -483,7 +483,7 @@ pub fn run_visualizer_cli() -> Result<(), Box<dyn std::error::Error>> {
         }
         let bands = vis.bands();
         let frame = build_audio_frame(&bands, brightness);
-        if let Err(e) = manager.apply_frame(&frame) {
+        if let Err(e) = manager.apply_frame_with_lightbar(&frame, current.lightbar_enabled) {
             eprintln!("Device write warning: {}", e);
             thread::sleep(Duration::from_millis(250));
             if let Ok(m) = BackendManager::load_all(&current) {

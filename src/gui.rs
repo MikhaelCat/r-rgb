@@ -153,6 +153,7 @@ struct I18n {
     speed: &'static str,
     direction: &'static str,
     custom_color: &'static str,
+    lightbar_power: &'static str,
     secondary_zone: &'static str,
     audio_mode: &'static str,
     audio_missing: &'static str,
@@ -194,6 +195,7 @@ fn i18n(lang: Language) -> I18n {
             speed: "Скорость",
             direction: "Направление",
             custom_color: "Свой цвет",
+            lightbar_power: "Полоска и логотип",
             secondary_zone: "Отдельная зона",
             audio_mode: "Аудио FFT",
             audio_missing: "Нужен pw-record или parec",
@@ -232,6 +234,7 @@ fn i18n(lang: Language) -> I18n {
             speed: "Speed",
             direction: "Direction",
             custom_color: "Custom color",
+            lightbar_power: "Lightbar & logo",
             secondary_zone: "Separate zone",
             audio_mode: "Audio FFT",
             audio_missing: "Requires pw-record or parec",
@@ -290,25 +293,29 @@ enum WorkerJob {
     ApplySettings {
         settings: Settings,
         save_path: Option<PathBuf>,
+        debounce: bool,
     },
     AudioFrame {
         bands: [f32; NUM_BANDS],
         brightness: f32,
+        lightbar_enabled: bool,
     },
 }
 
 struct HardwareWorker {
     condvar: Condvar,
-    job: Mutex<Option<WorkerJob>>,
+    state: Mutex<(Option<WorkerJob>, Instant)>,
 }
 
 static HW_WORKER: std::sync::OnceLock<HardwareWorker> = std::sync::OnceLock::new();
+
+const SLIDER_DEBOUNCE: Duration = Duration::from_millis(160);
 
 fn get_hw_worker() -> &'static HardwareWorker {
     HW_WORKER.get_or_init(|| {
         let worker = HardwareWorker {
             condvar: Condvar::new(),
-            job: Mutex::new(None),
+            state: Mutex::new((None, Instant::now())),
         };
 
         thread::Builder::new()
@@ -318,26 +325,41 @@ fn get_hw_worker() -> &'static HardwareWorker {
                 let mut cached_manager: Option<BackendManager> = None;
 
                 loop {
-                    let mut lock = w.job.lock().unwrap_or_else(|e| e.into_inner());
-                    while lock.is_none() {
-                        lock = w.condvar.wait(lock).unwrap_or_else(|e| e.into_inner());
-                    }
-                    let is_settings =
-                        matches!(lock.as_ref(), Some(WorkerJob::ApplySettings { .. }));
-                    drop(lock);
-
-                    if is_settings {
-                        thread::sleep(Duration::from_millis(30));
-                    }
-
-                    let mut lock = w.job.lock().unwrap_or_else(|e| e.into_inner());
-                    let job = lock.take();
-                    drop(lock);
+                    let job = {
+                        let mut lock = w.state.lock().unwrap_or_else(|e| e.into_inner());
+                        while lock.0.is_none() {
+                            lock = w.condvar.wait(lock).unwrap_or_else(|e| e.into_inner());
+                        }
+                        // True trailing-edge debounce for slider drags:
+                        // wait until no new slider event has arrived for SLIDER_DEBOUNCE
+                        // so the onboard MCU never gets reset mid-drag (zero flickering!).
+                        loop {
+                            let needs_wait = matches!(
+                                lock.0.as_ref(),
+                                Some(WorkerJob::ApplySettings { debounce: true, .. })
+                            );
+                            if !needs_wait {
+                                break;
+                            }
+                            let elapsed = lock.1.elapsed();
+                            if elapsed >= SLIDER_DEBOUNCE {
+                                break;
+                            }
+                            let remaining = SLIDER_DEBOUNCE - elapsed;
+                            let (guard, _) = w
+                                .condvar
+                                .wait_timeout(lock, remaining)
+                                .unwrap_or_else(|e| e.into_inner());
+                            lock = guard;
+                        }
+                        lock.0.take()
+                    };
 
                     match job {
                         Some(WorkerJob::ApplySettings {
                             settings: s,
                             save_path,
+                            ..
                         }) => {
                             if let Some(path) = save_path {
                                 let _ = settings::save(&s, &path);
@@ -353,11 +375,14 @@ fn get_hw_worker() -> &'static HardwareWorker {
                                 },
                             };
 
-                            let res = if s.independent_zones {
+                            let res = if s.independent_zones || !s.lightbar_enabled {
                                 let mut bar_settings = s.clone();
-                                bar_settings.effect = "static".to_string();
-                                bar_settings.color =
-                                    s.bar_color.clone().unwrap_or_else(|| s.color.clone());
+                                bar_settings.enabled = s.enabled && s.lightbar_enabled;
+                                if s.independent_zones {
+                                    bar_settings.effect = "static".to_string();
+                                    bar_settings.color =
+                                        s.bar_color.clone().unwrap_or_else(|| s.color.clone());
+                                }
                                 let kb_scene = build_scene(&s);
                                 let bar_scene = build_scene(&bar_settings);
                                 mgr.apply_scenes_zoned(&kb_scene, &s, &bar_scene, &bar_settings)
@@ -369,14 +394,21 @@ fn get_hw_worker() -> &'static HardwareWorker {
                                 cached_manager = None;
                             }
                         }
-                        Some(WorkerJob::AudioFrame { bands, brightness }) => {
+                        Some(WorkerJob::AudioFrame {
+                            bands,
+                            brightness,
+                            lightbar_enabled,
+                        }) => {
                             if cached_manager.is_none() {
                                 cached_manager =
                                     BackendManager::load_all(&Settings::default()).ok();
                             }
                             if let Some(ref mut mgr) = cached_manager {
                                 let frame = build_audio_frame(&bands, brightness);
-                                if mgr.apply_frame(&frame).is_err() {
+                                if mgr
+                                    .apply_frame_with_lightbar(&frame, lightbar_enabled)
+                                    .is_err()
+                                {
                                     cached_manager = None;
                                 }
                             }
@@ -392,20 +424,35 @@ fn get_hw_worker() -> &'static HardwareWorker {
 }
 
 fn schedule_hardware_apply(settings: &Settings, save_path: Option<&PathBuf>) {
+    schedule_hardware_apply_mode(settings, save_path, false);
+}
+
+fn schedule_hardware_apply_debounced(settings: &Settings, save_path: Option<&PathBuf>) {
+    schedule_hardware_apply_mode(settings, save_path, true);
+}
+
+fn schedule_hardware_apply_mode(settings: &Settings, save_path: Option<&PathBuf>, debounce: bool) {
     let worker = get_hw_worker();
-    let mut lock = worker.job.lock().unwrap_or_else(|e| e.into_inner());
-    *lock = Some(WorkerJob::ApplySettings {
+    let mut lock = worker.state.lock().unwrap_or_else(|e| e.into_inner());
+    lock.0 = Some(WorkerJob::ApplySettings {
         settings: settings.clone(),
         save_path: save_path.cloned(),
+        debounce,
     });
+    lock.1 = Instant::now();
     worker.condvar.notify_one();
 }
 
-fn schedule_audio_frame(bands: [f32; NUM_BANDS], brightness: f32) {
+fn schedule_audio_frame(bands: [f32; NUM_BANDS], brightness: f32, lightbar_enabled: bool) {
     let worker = get_hw_worker();
-    let mut lock = worker.job.lock().unwrap_or_else(|e| e.into_inner());
-    if !matches!(lock.as_ref(), Some(WorkerJob::ApplySettings { .. })) {
-        *lock = Some(WorkerJob::AudioFrame { bands, brightness });
+    let mut lock = worker.state.lock().unwrap_or_else(|e| e.into_inner());
+    if !matches!(lock.0.as_ref(), Some(WorkerJob::ApplySettings { .. })) {
+        lock.0 = Some(WorkerJob::AudioFrame {
+            bands,
+            brightness,
+            lightbar_enabled,
+        });
+        lock.1 = Instant::now();
         worker.condvar.notify_one();
     }
 }
@@ -764,7 +811,7 @@ fn build_ui(app: &Application) {
         cr.clip();
         for i in 0..segs {
             let sx = bar_x + i as f64 * seg_w;
-            if power_on {
+            if power_on && st.settings.lightbar_enabled {
                 let (br, bg, bb) = if st.audio_enabled {
                     let norm_pos = if i < 12 {
                         (11 - i) as f32 / 11.0
@@ -868,12 +915,25 @@ fn build_ui(app: &Application) {
     custom_color_row.append(&color_btn);
     color_card.append(&custom_color_row);
 
+    let lightbar_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let lightbar_label = gtk4::Label::new(Some(t.lightbar_power));
+    lightbar_label.set_halign(gtk4::Align::Start);
+    lightbar_label.set_hexpand(true);
+    let lightbar_switch = gtk4::Switch::builder()
+        .active(initial_settings.lightbar_enabled)
+        .valign(gtk4::Align::Center)
+        .build();
+    lightbar_row.append(&lightbar_label);
+    lightbar_row.append(&lightbar_switch);
+    color_card.append(&lightbar_row);
+
     let zone_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let zone_label = gtk4::Label::new(Some(t.secondary_zone));
     zone_label.set_halign(gtk4::Align::Start);
     zone_label.set_hexpand(true);
     let zone_switch = gtk4::Switch::builder()
         .active(initial_settings.independent_zones)
+        .sensitive(initial_settings.lightbar_enabled)
         .valign(gtk4::Align::Center)
         .build();
     let bar_dialog = gtk4::ColorDialog::builder()
@@ -889,7 +949,7 @@ fn build_ui(app: &Application) {
                 .unwrap_or(&initial_settings.color),
         ))
         .valign(gtk4::Align::Center)
-        .sensitive(initial_settings.independent_zones)
+        .sensitive(initial_settings.lightbar_enabled && initial_settings.independent_zones)
         .build();
     zone_row.append(&zone_label);
     zone_row.append(&bar_color_btn);
@@ -1508,7 +1568,7 @@ fn build_ui(app: &Application) {
                 (st.settings.clone(), st.config_path.clone())
             };
             mark_sw(&hex);
-            schedule_hardware_apply(&s_copy, Some(&cfg));
+            schedule_hardware_apply_debounced(&s_copy, Some(&cfg));
             rebuild_sim();
         });
     }
@@ -1527,6 +1587,29 @@ fn build_ui(app: &Application) {
                 st.settings.bar_color = Some(hex);
                 (st.settings.clone(), st.config_path.clone())
             };
+            schedule_hardware_apply_debounced(&s_copy, Some(&cfg));
+            rebuild_sim();
+        });
+    }
+
+    {
+        let state = state.clone();
+        let zone_sw = zone_switch.clone();
+        let bar_color_btn = bar_color_btn.clone();
+        let rebuild_sim = rebuild_simulators.clone();
+        let sup = suppress_controls.clone();
+        lightbar_switch.connect_notify_local(Some("active"), move |sw, _| {
+            let active = sw.is_active();
+            zone_sw.set_sensitive(active);
+            bar_color_btn.set_sensitive(active && zone_sw.is_active());
+            if sup.get() {
+                return;
+            }
+            let (s_copy, cfg) = {
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                st.settings.lightbar_enabled = active;
+                (st.settings.clone(), st.config_path.clone())
+            };
             schedule_hardware_apply(&s_copy, Some(&cfg));
             rebuild_sim();
         });
@@ -1535,11 +1618,12 @@ fn build_ui(app: &Application) {
     {
         let state = state.clone();
         let bar_color_btn = bar_color_btn.clone();
+        let lightbar_sw = lightbar_switch.clone();
         let rebuild_sim = rebuild_simulators.clone();
         let sup = suppress_controls.clone();
         zone_switch.connect_notify_local(Some("active"), move |sw, _| {
             let active = sw.is_active();
-            bar_color_btn.set_sensitive(active);
+            bar_color_btn.set_sensitive(active && lightbar_sw.is_active());
             if sup.get() {
                 return;
             }
@@ -1564,13 +1648,19 @@ fn build_ui(app: &Application) {
             if sup.get() {
                 return;
             }
-            let (s_copy, cfg) = {
+            let update = {
                 let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-                st.settings.brightness = (sc.value() / 100.0) as f32;
-                (st.settings.clone(), st.config_path.clone())
+                if (st.settings.brightness * 100.0).round() as i32 == pct {
+                    None
+                } else {
+                    st.settings.brightness = (pct as f32) / 100.0;
+                    Some((st.settings.clone(), st.config_path.clone()))
+                }
             };
-            schedule_hardware_apply(&s_copy, Some(&cfg));
-            rebuild_sim();
+            if let Some((s_copy, cfg)) = update {
+                schedule_hardware_apply_debounced(&s_copy, Some(&cfg));
+                rebuild_sim();
+            }
         });
     }
 
@@ -1585,13 +1675,19 @@ fn build_ui(app: &Application) {
             if sup.get() {
                 return;
             }
-            let (s_copy, cfg) = {
+            let update = {
                 let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-                st.settings.speed = (sc.value() / 100.0) as f32;
-                (st.settings.clone(), st.config_path.clone())
+                if (st.settings.speed * 100.0).round() as i32 == pct {
+                    None
+                } else {
+                    st.settings.speed = (pct as f32) / 100.0;
+                    Some((st.settings.clone(), st.config_path.clone()))
+                }
             };
-            schedule_hardware_apply(&s_copy, Some(&cfg));
-            rebuild_sim();
+            if let Some((s_copy, cfg)) = update {
+                schedule_hardware_apply_debounced(&s_copy, Some(&cfg));
+                rebuild_sim();
+            }
         });
     }
 
@@ -1657,14 +1753,18 @@ fn build_ui(app: &Application) {
                                 st.audio_bands = bands;
                                 tick = (tick + 1) % 2;
                                 if tick == 0 {
-                                    Some((bands, st.settings.brightness))
+                                    Some((
+                                        bands,
+                                        st.settings.brightness,
+                                        st.settings.lightbar_enabled,
+                                    ))
                                 } else {
                                     None
                                 }
                             }
                         };
-                        if let Some((bands, bri)) = dispatch {
-                            schedule_audio_frame(bands, bri);
+                        if let Some((bands, bri, lb_on)) = dispatch {
+                            schedule_audio_frame(bands, bri, lb_on);
                         }
                         glib::ControlFlow::Continue
                     });
@@ -1812,6 +1912,7 @@ fn build_ui(app: &Application) {
         let power_btn = power_btn.clone();
         let bright_sc = brightness_scale.clone();
         let speed_sc = speed_scale.clone();
+        let lightbar_sw = lightbar_switch.clone();
         let zone_sw = zone_switch.clone();
         let bar_btn = bar_color_btn.clone();
         let dir_dd = dir_dropdown.clone();
@@ -1848,8 +1949,10 @@ fn build_ui(app: &Application) {
             power_btn.set_active(target.enabled);
             bright_sc.set_value(target.brightness as f64 * 100.0);
             speed_sc.set_value(target.speed as f64 * 100.0);
+            lightbar_sw.set_active(target.lightbar_enabled);
             zone_sw.set_active(target.independent_zones);
-            bar_btn.set_sensitive(target.independent_zones);
+            zone_sw.set_sensitive(target.lightbar_enabled);
+            bar_btn.set_sensitive(target.lightbar_enabled && target.independent_zones);
             if let Some(pos) = DIRECTIONS.iter().position(|&d| d == target.direction) {
                 dir_dd.set_selected(pos as u32);
             }
@@ -1946,6 +2049,7 @@ fn build_ui(app: &Application) {
         let tab_s = tab_system_page.clone();
         let color_title = color_title.clone();
         let custom_color_label = custom_color_label.clone();
+        let lightbar_label = lightbar_label.clone();
         let zone_label = zone_label.clone();
         let dynamics_title = dynamics_title.clone();
         let bright_label = bright_label.clone();
@@ -1987,6 +2091,7 @@ fn build_ui(app: &Application) {
             tab_s.set_title(Some(tr.tab_system));
             color_title.set_label(tr.color_section);
             custom_color_label.set_label(tr.custom_color);
+            lightbar_label.set_label(tr.lightbar_power);
             zone_label.set_label(tr.secondary_zone);
             dynamics_title.set_label(tr.dynamics_section);
             bright_label.set_label(tr.brightness);

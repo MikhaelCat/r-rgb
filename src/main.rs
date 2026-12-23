@@ -141,6 +141,10 @@ enum Commands {
         #[arg(long)]
         independent_zones: Option<bool>,
 
+        /// Enable or disable secondary lightbar / logo zone (true/false)
+        #[arg(long)]
+        lightbar: Option<bool>,
+
         /// Save settings even if no device is currently connected
         #[arg(long)]
         save_only: bool,
@@ -179,7 +183,9 @@ fn describe(s: &Settings) {
         ));
     }
     parts.push(format!("brightness {}%", (s.brightness * 100.0).round()));
-    if s.independent_zones {
+    if !s.lightbar_enabled {
+        parts.push("lightbar off".to_string());
+    } else if s.independent_zones {
         let bar = s.bar_color.as_deref().unwrap_or(&s.color);
         parts.push(format!("lightbar {}", bar));
     }
@@ -190,13 +196,16 @@ fn apply_with_manager(
     manager: &mut BackendManager,
     settings: &Settings,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if settings.independent_zones {
+    if settings.independent_zones || !settings.lightbar_enabled {
         let mut bar_settings = settings.clone();
-        bar_settings.effect = "static".to_string();
-        bar_settings.color = settings
-            .bar_color
-            .clone()
-            .unwrap_or_else(|| settings.color.clone());
+        bar_settings.enabled = settings.enabled && settings.lightbar_enabled;
+        if settings.independent_zones {
+            bar_settings.effect = "static".to_string();
+            bar_settings.color = settings
+                .bar_color
+                .clone()
+                .unwrap_or_else(|| settings.color.clone());
+        }
         let kb_scene = build_scene(settings);
         let bar_scene = build_scene(&bar_settings);
         manager.apply_scenes_zoned(&kb_scene, settings, &bar_scene, &bar_settings)?;
@@ -692,6 +701,7 @@ fn main() {
             wave_size,
             bar_color,
             independent_zones,
+            lightbar,
             save_only,
         }) => {
             current.enabled = true;
@@ -728,6 +738,9 @@ fn main() {
                 }
             } else if let Some(iz) = independent_zones {
                 current.independent_zones = iz;
+            }
+            if let Some(lb) = lightbar {
+                current.lightbar_enabled = lb;
             }
             if let Some(s) = speed {
                 current.speed = (s / 100.0).clamp(0.0, 1.0);
