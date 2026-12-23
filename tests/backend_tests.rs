@@ -347,3 +347,141 @@ fn test_wooting_reports_and_rgb565() {
     };
     assert!(wooting::match_entry(&w60).is_some());
 }
+
+#[test]
+fn test_all_50_effects_quality_invariants() {
+    use std::collections::HashSet;
+
+    assert_eq!(EFFECTS.len(), 50);
+    for eff in EFFECTS {
+        let mk = |dir: &str, size: f32, col: &str| Settings {
+            enabled: true,
+            effect: eff.id.to_string(),
+            color: col.to_string(),
+            highlight: "#ffffff".to_string(),
+            speed: 0.5,
+            brightness: 1.0,
+            direction: dir.to_string(),
+            wave_size: size,
+            ..Default::default()
+        };
+
+        let sc = build_scene(&mk("right", 0.5, "#ff0000"));
+        let sc_left = build_scene(&mk("left", 0.5, "#ff0000"));
+        let sc_small = build_scene(&mk("right", 0.1, "#ff0000"));
+        let sc_blue = build_scene(&mk("right", 0.5, "#0000ff"));
+
+        // 1. Exact period alignment across all multi-slot effects
+        let totals: HashSet<u32> = sc
+            .effects
+            .values()
+            .map(|e| e.transitions.iter().map(|t| t.duration as u32).sum())
+            .collect();
+        assert!(
+            totals.len() <= 1,
+            "Effect '{}' has mismatched slot periods: {:?}",
+            eff.id,
+            totals
+        );
+
+        // 2. Smooth loop closure & valid transition counts
+        for (&slot, e) in &sc.effects {
+            assert!(
+                !e.transitions.is_empty() && e.transitions.len() <= protocol::MAX_TRANSITIONS,
+                "Effect '{}' slot {} invalid transition count {}",
+                eff.id,
+                slot,
+                e.transitions.len()
+            );
+            let mut cur = [
+                (e.start.0 as i32) << 4,
+                (e.start.1 as i32) << 4,
+                (e.start.2 as i32) << 4,
+            ];
+            for tr in &e.transitions {
+                assert!(tr.duration >= 1, "Zero duration in '{}'", eff.id);
+                cur[0] += tr.slope.0 as i32 * tr.duration as i32;
+                cur[1] += tr.slope.1 as i32 * tr.duration as i32;
+                cur[2] += tr.slope.2 as i32 * tr.duration as i32;
+            }
+            let end = [cur[0] >> 4, cur[1] >> 4, cur[2] >> 4];
+            let loop_err = (end[0] - e.start.0 as i32)
+                .abs()
+                .max((end[1] - e.start.1 as i32).abs())
+                .max((end[2] - e.start.2 as i32).abs());
+            assert!(
+                loop_err <= 8,
+                "Effect '{}' slot {} has harsh loop jump {}",
+                eff.id,
+                slot,
+                loop_err
+            );
+        }
+
+        // 3. Directional presets MUST respond to direction AND wave_size (compare deterministically by slot)
+        if eff.uses_direction {
+            let waves_eq = |a: &r_rgb::effects::Scene, b: &r_rgb::effects::Scene| {
+                a.effects.iter().all(|(k, v)| {
+                    b.effects
+                        .get(k)
+                        .map(|bv| bv.wave == v.wave)
+                        .unwrap_or(false)
+                })
+            };
+            assert!(
+                !waves_eq(&sc, &sc_left),
+                "Effect '{}' has uses_direction=true but ignores direction",
+                eff.id
+            );
+            assert!(
+                !waves_eq(&sc, &sc_small),
+                "Effect '{}' has uses_direction=true but ignores wave_size",
+                eff.id
+            );
+        }
+
+        // 4. Color-customizable presets MUST respond to color
+        if eff.uses_color {
+            let changed = if !sc.effects.is_empty() {
+                sc.effects.iter().any(|(k, v)| {
+                    sc_blue
+                        .effects
+                        .get(k)
+                        .map(|bv| bv.start != v.start || bv.transitions != v.transitions)
+                        .unwrap_or(true)
+                })
+            } else {
+                sc.keys.iter().any(|(k, v)| {
+                    sc_blue
+                        .keys
+                        .get(k)
+                        .map(|bv| bv.color != v.color)
+                        .unwrap_or(true)
+                })
+            };
+            assert!(
+                changed,
+                "Effect '{}' has uses_color=true but ignores color",
+                eff.id
+            );
+        }
+
+        // 5. All animated presets must produce multiple distinct colors over time
+        if eff.id != "static" && eff.id != "reactive" {
+            let sim = Simulator::new(sc);
+            let mut uniq = HashSet::new();
+            for t in 0..20 {
+                let frame = sim.render_frame(t as f32 * 0.25);
+                for c in frame.keys.values() {
+                    uniq.insert(*c);
+                }
+            }
+            assert!(
+                uniq.len() > 2,
+                "Effect '{}' appears static/dead ({} unique colors)",
+                eff.id,
+                uniq.len()
+            );
+        }
+    }
+}

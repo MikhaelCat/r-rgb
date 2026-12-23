@@ -2,6 +2,16 @@
 
 All notable changes to `rrgb` are documented in this file.
 
+## [2.1.1] - 2026-12-24
+
+### Fixed — All 50 Lighting Presets Audit
+- Added `apply_user_wave()` so every preset advertising directional control genuinely honors both `direction` and `wave_size` (previously ignored on `aurora`, `neon`, `ocean`, `matrix`, `inferno`, `solar`, `galaxy`, `supernova`, `eclipse`, `emerald`, `golden`, `sonar`, `forest`, `nebula`, `overclock`, `lavender`, `cotton`, `sakura`, `sunset`, `dusk`, `vaporwave`, `citrus`, `mirage`).
+- Added `align_effect_periods()` so multi-slot presets (`police`, `siren`, `cyberpunk`, `tron`, `magma`, `toxic`, `overclock`, `glitch`, `blizzard`, `meteor`, `amethyst`) stay permanently synchronized with zero phase drift.
+- Fixed harsh loop snaps in `blizzard`, `meteor`, and `amethyst` slot 7 where the fade-out back to base color was skipped when `rest == 0`.
+- Replaced the permanently dead black slot 3 in `glitch` with an active electric violet pulse.
+- Marked pure random-twinkle presets (`blizzard`, `meteor`, `amethyst`) accurately with `uses_direction: false`.
+- Added permanent automated invariant test (`test_all_50_effects_quality_invariants`) checking period alignment, loop closure, direction/wave_size/color responsiveness, and animation liveness across all 50 presets.
+
 ## [2.1.0] - 2026-12-24
 
 ### Interface Redesign

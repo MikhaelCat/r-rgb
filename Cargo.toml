@@ -1,6 +1,6 @@
 [package]
 name = "r-rgb"
-version = "2.1.0"
+version = "2.1.1"
 edition = "2021"
 authors = ["MikhaelCat"]
 description = "Universal low-overhead Rust RGB lighting controller and native Adwaita GUI for all Linux keyboards"

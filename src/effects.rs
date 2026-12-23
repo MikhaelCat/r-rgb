@@ -225,7 +225,7 @@ pub const EFFECTS: &[EffectInfo] = &[
         uses_color: false,
         uses_highlight: false,
         uses_speed: true,
-        uses_direction: true,
+        uses_direction: false,
     },
     EffectInfo {
         id: "toxic",
@@ -336,7 +336,7 @@ pub const EFFECTS: &[EffectInfo] = &[
         uses_color: false,
         uses_highlight: false,
         uses_speed: true,
-        uses_direction: true,
+        uses_direction: false,
     },
     // --- Mood, Chill & Ambient (32..38) ---
     EffectInfo {
@@ -397,7 +397,7 @@ pub const EFFECTS: &[EffectInfo] = &[
         uses_color: false,
         uses_highlight: false,
         uses_speed: true,
-        uses_direction: true,
+        uses_direction: false,
     },
     EffectInfo {
         id: "golden",
@@ -701,8 +701,62 @@ fn make_rainbow(brightness: f32, p: f32) -> Effect {
     Effect::new(scaled[0], transitions, None)
 }
 
+/// Guarantee every effect slot in a multi-slot scene shares the exact same total duration
+/// so slots never drift out of phase over long runs.
+fn align_effect_periods(scene: &mut Scene) {
+    if scene.effects.len() <= 1 {
+        return;
+    }
+    let max_total: u32 = scene
+        .effects
+        .values()
+        .map(|e| e.transitions.iter().map(|t| t.duration as u32).sum())
+        .max()
+        .unwrap_or(0);
+    if max_total == 0 {
+        return;
+    }
+
+    for eff in scene.effects.values_mut() {
+        let total: u32 = eff.transitions.iter().map(|t| t.duration as u32).sum();
+        if total < max_total {
+            let diff = max_total - total;
+            // Append a zero-slope hold transition if room allows, else extend the final transition
+            if eff.transitions.len() < protocol::MAX_TRANSITIONS {
+                eff.transitions.push(protocol::Transition {
+                    slope: (0, 0, 0),
+                    duration: diff.min(0xFFFF) as u16,
+                });
+            } else if let Some(last) = eff.transitions.last_mut() {
+                last.duration = (last.duration as u32 + diff).min(0xFFFF) as u16;
+            }
+        }
+    }
+}
+
+/// Ensure every preset whose metadata advertises `uses_direction: true`
+/// genuinely applies the user's chosen wave `direction` and `wave_size`.
+fn apply_user_wave(scene: &mut Scene, settings: &Settings) {
+    let uses_dir = EFFECTS
+        .iter()
+        .find(|e| e.id == settings.effect)
+        .map(|e| e.uses_direction)
+        .unwrap_or(false);
+    if !uses_dir {
+        return;
+    }
+    let wave = get_wave(settings);
+    for eff in scene.effects.values_mut() {
+        eff.wave = Some(wave);
+    }
+}
+
 pub fn build_scene(settings: &Settings) -> Scene {
     let mut scene = build_scene_inner(settings);
+    if settings.enabled {
+        apply_user_wave(&mut scene, settings);
+        align_effect_periods(&mut scene);
+    }
     populate_alc_zones(&mut scene);
     scene
 }
@@ -1122,23 +1176,28 @@ fn build_scene_inner(settings: &Settings) -> Scene {
         }
         "blizzard" => {
             // Arctic blizzard: icy howling polar whites and cyan frost gusts across keys
-            let p = period(settings.speed, 4.0, 0.6);
+            let p = period(settings.speed, 4.0, 0.8);
             let ice_white = scale_color((255, 255, 255), settings.brightness);
             let ice_cyan = scale_color((130, 230, 255), settings.brightness);
             let ice_blue = scale_color((0, 60, 160), settings.brightness);
-            let gust = units(p * 0.12);
-            let linger = units(p * 0.28);
-            let calm = units(p * 0.60);
+            let gust = p * 0.12;
+            let linger = p * 0.28;
+            let active = gust + linger;
             let mut effects = HashMap::new();
             for slot in 0..STAR_SLOTS {
-                let delay = units(slot as f32 * (p * 0.60 / (STAR_SLOTS as f32)));
-                let frames = &[
-                    (ice_blue, delay),
-                    (ice_white, gust),
-                    (ice_cyan, linger),
-                    (ice_blue, calm),
-                ];
-                let (tr, _) = fade(ice_blue, frames);
+                let offset = (slot as f32) * (p - active) / ((STAR_SLOTS - 1) as f32);
+                let mut frames = Vec::new();
+                if offset >= TIME_UNIT {
+                    frames.push((ice_blue, units(offset)));
+                }
+                frames.push((ice_white, units(gust)));
+                frames.push((ice_cyan, units(linger * 0.5)));
+                frames.push((ice_blue, units(linger * 0.5)));
+                let rest = p - offset - active;
+                if rest >= TIME_UNIT {
+                    frames.push((ice_blue, units(rest)));
+                }
+                let (tr, _) = fade(ice_blue, &frames);
                 effects.insert(slot as u8, Effect::new(ice_blue, tr, None));
             }
             let mut codes: Vec<u8> = layout::get_keys().iter().map(|k| k.code).collect();
@@ -1447,22 +1506,27 @@ fn build_scene_inner(settings: &Settings) -> Scene {
         }
         "meteor" => {
             // High-speed incandescent shooting stars on dark backdrop
-            let p = period(settings.speed, 2.5, 0.4);
-            let flash = units(p * 0.08);
-            let tail = units(p * 0.22);
-            let rest = units(p * 0.70);
+            let p = period(settings.speed, 3.0, 0.8);
+            let flash = p * 0.08;
+            let tail = p * 0.22;
+            let active = flash + tail;
             let meteor_head = scale_color((255, 255, 230), settings.brightness);
             let meteor_tail = scale_color((255, 140, 20), settings.brightness);
             let mut effects = HashMap::new();
             for slot in 0..STAR_SLOTS {
-                let delay = units(slot as f32 * (p * 0.70 / (STAR_SLOTS as f32)));
-                let frames = &[
-                    (BLACK, delay),
-                    (meteor_head, flash),
-                    (meteor_tail, tail),
-                    (BLACK, rest),
-                ];
-                let (transitions, _) = fade(BLACK, frames);
+                let offset = (slot as f32) * (p - active) / ((STAR_SLOTS - 1) as f32);
+                let mut frames = Vec::new();
+                if offset >= TIME_UNIT {
+                    frames.push((BLACK, units(offset)));
+                }
+                frames.push((meteor_head, units(flash)));
+                frames.push((meteor_tail, units(tail * 0.5)));
+                frames.push((BLACK, units(tail * 0.5)));
+                let rest = p - offset - active;
+                if rest >= TIME_UNIT {
+                    frames.push((BLACK, units(rest)));
+                }
+                let (transitions, _) = fade(BLACK, &frames);
                 effects.insert(slot as u8, Effect::new(BLACK, transitions, None));
             }
             let mut codes: Vec<u8> = layout::get_keys().iter().map(|k| k.code).collect();
@@ -1607,23 +1671,28 @@ fn build_scene_inner(settings: &Settings) -> Scene {
         }
         "amethyst" => {
             // Amethyst geode: deep royal violet core with diamond facet shimmers
-            let p = period(settings.speed, 5.0, 0.8);
+            let p = period(settings.speed, 5.0, 0.9);
             let violet_deep = scale_color((70, 0, 140), settings.brightness);
             let magenta_bright = scale_color((220, 40, 220), settings.brightness);
             let crystal_white = scale_color((250, 230, 255), settings.brightness);
-            let shimmer = units(p * 0.12);
-            let glow = units(p * 0.38);
-            let rest = units(p * 0.50);
+            let shimmer = p * 0.12;
+            let glow = p * 0.34;
+            let active = shimmer + glow;
             let mut effects = HashMap::new();
             for slot in 0..STAR_SLOTS {
-                let delay = units(slot as f32 * (p * 0.50 / (STAR_SLOTS as f32)));
-                let frames = &[
-                    (violet_deep, delay),
-                    (crystal_white, shimmer),
-                    (magenta_bright, glow),
-                    (violet_deep, rest),
-                ];
-                let (tr, _) = fade(violet_deep, frames);
+                let offset = (slot as f32) * (p - active) / ((STAR_SLOTS - 1) as f32);
+                let mut frames = Vec::new();
+                if offset >= TIME_UNIT {
+                    frames.push((violet_deep, units(offset)));
+                }
+                frames.push((crystal_white, units(shimmer)));
+                frames.push((magenta_bright, units(glow * 0.5)));
+                frames.push((violet_deep, units(glow * 0.5)));
+                let rest = p - offset - active;
+                if rest >= TIME_UNIT {
+                    frames.push((violet_deep, units(rest)));
+                }
+                let (tr, _) = fade(violet_deep, &frames);
                 effects.insert(slot as u8, Effect::new(violet_deep, tr, None));
             }
             let mut codes: Vec<u8> = layout::get_keys().iter().map(|k| k.code).collect();
@@ -1922,7 +1991,7 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                 scale_color((255, 0, 80), settings.brightness),
                 scale_color((0, 255, 240), settings.brightness),
                 scale_color((255, 255, 255), settings.brightness),
-                BLACK,
+                scale_color((160, 0, 255), settings.brightness),
             ];
 
             for (slot, &col) in palette.iter().enumerate() {
