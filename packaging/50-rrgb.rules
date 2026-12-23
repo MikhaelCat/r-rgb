@@ -1,7 +1,49 @@
-# KLC Keyboard
-SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1038", ATTRS{idProduct}=="1122", MODE="0666", GROUP="users", TAG+="systemd", ENV{SYSTEMD_WANTS}+="rrgb-restore.service"
-SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1038", ATTRS{idProduct}=="113a", MODE="0666", GROUP="users", TAG+="systemd", ENV{SYSTEMD_WANTS}+="rrgb-restore.service"
-# ALC Lightbar / Logo
-SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1038", ATTRS{idProduct}=="1161", MODE="0666", GROUP="users", TAG+="systemd", ENV{SYSTEMD_WANTS}+="rrgb-restore.service"
-# MSI 3-Zone
-SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1770", ATTRS{idProduct}=="ff00", MODE="0666", GROUP="users", TAG+="systemd", ENV{SYSTEMD_WANTS}+="rrgb-restore.service"
+# rrgb v2.0 udev rules — grants unprivileged access to supported RGB keyboards & backlights
+
+# --- SteelSeries / MSI Per-Key KLC Keyboards ---
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1038", ATTRS{idProduct}=="1122", MODE="0660", GROUP="users", TAG+="uaccess", TAG+="systemd", ENV{SYSTEMD_WANTS}+="rrgb-restore.service"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1038", ATTRS{idProduct}=="1124", MODE="0660", GROUP="users", TAG+="uaccess", TAG+="systemd", ENV{SYSTEMD_WANTS}+="rrgb-restore.service"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1038", ATTRS{idProduct}=="1125", MODE="0660", GROUP="users", TAG+="uaccess", TAG+="systemd", ENV{SYSTEMD_WANTS}+="rrgb-restore.service"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1038", ATTRS{idProduct}=="1128", MODE="0660", GROUP="users", TAG+="uaccess", TAG+="systemd", ENV{SYSTEMD_WANTS}+="rrgb-restore.service"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1038", ATTRS{idProduct}=="1129", MODE="0660", GROUP="users", TAG+="uaccess", TAG+="systemd", ENV{SYSTEMD_WANTS}+="rrgb-restore.service"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1038", ATTRS{idProduct}=="113a", MODE="0660", GROUP="users", TAG+="uaccess", TAG+="systemd", ENV{SYSTEMD_WANTS}+="rrgb-restore.service"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1038", ATTRS{idProduct}=="113b", MODE="0660", GROUP="users", TAG+="uaccess", TAG+="systemd", ENV{SYSTEMD_WANTS}+="rrgb-restore.service"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1038", ATTRS{idProduct}=="113c", MODE="0660", GROUP="users", TAG+="uaccess", TAG+="systemd", ENV{SYSTEMD_WANTS}+="rrgb-restore.service"
+
+# --- SteelSeries / MSI ALC Lightbars & Dragon Logos ---
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1038", ATTRS{idProduct}=="1161", MODE="0660", GROUP="users", TAG+="uaccess", TAG+="systemd", ENV{SYSTEMD_WANTS}+="rrgb-restore.service"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1038", ATTRS{idProduct}=="1162", MODE="0660", GROUP="users", TAG+="uaccess", TAG+="systemd", ENV{SYSTEMD_WANTS}+="rrgb-restore.service"
+
+# --- MSI Legacy 3-Zone Gaming Keyboard ---
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1770", ATTRS{idProduct}=="ff00", MODE="0660", GROUP="users", TAG+="uaccess", TAG+="systemd", ENV{SYSTEMD_WANTS}+="rrgb-restore.service"
+
+# --- Razer Chroma Keyboards ---
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1532", MODE="0660", GROUP="users", TAG+="uaccess"
+
+# --- Logitech G-Series RGB Keyboards ---
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", MODE="0660", GROUP="users", TAG+="uaccess"
+
+# --- Corsair RGB Keyboards ---
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1b1c", MODE="0660", GROUP="users", TAG+="uaccess"
+
+# --- Wooting Analog RGB Keyboards (Legacy + Modern VIDs) ---
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="03eb", ATTRS{idProduct}=="ff01", MODE="0660", GROUP="users", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="03eb", ATTRS{idProduct}=="ff02", MODE="0660", GROUP="users", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="31e3", MODE="0660", GROUP="users", TAG+="uaccess"
+
+# --- Popular QMK / VIA / Vial Mechanical Keyboards ---
+# Keychron
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3434", MODE="0660", GROUP="users", TAG+="uaccess"
+# Glorious
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="320f", MODE="0660", GROUP="users", TAG+="uaccess"
+# Akko / MonsGeek / Royuan
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3151", MODE="0660", GROUP="users", TAG+="uaccess"
+# NuPhy
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="19f5", MODE="0660", GROUP="users", TAG+="uaccess"
+# ZSA (Moonlander / ErgoDox EZ / Voyager)
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="3297", MODE="0660", GROUP="users", TAG+="uaccess"
+# OLKB / Planck / Preonic / QMK generic
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="feed", MODE="0660", GROUP="users", TAG+="uaccess"
+
+# --- Linux Kernel Sysfs Keyboard Backlights ---
+ACTION=="add", SUBSYSTEM=="leds", KERNEL=="*kbd_backlight*", RUN+="/bin/chgrp users /sys/class/leds/%k/brightness", RUN+="/bin/chmod g+w /sys/class/leds/%k/brightness"

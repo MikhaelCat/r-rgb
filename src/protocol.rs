@@ -331,16 +331,26 @@ pub fn fade(
         .max()
         .unwrap_or(0);
 
-        let min_duration = (need + 126) / 127;
+        let min_duration = ((need + 126) / 127).min(0xFFFF);
         duration = duration.max(min_duration as u16);
 
-        let s0 = (target[0] - current[0]) / (duration as i32);
-        let s1 = (target[1] - current[1]) / (duration as i32);
-        let s2 = (target[2] - current[2]) / (duration as i32);
+        let d = duration as i32;
+        let div_round = |delta: i32| -> i32 {
+            let q = if delta >= 0 {
+                (delta + d / 2) / d
+            } else {
+                (delta - d / 2) / d
+            };
+            q.clamp(-127, 127)
+        };
 
-        current[0] += s0 * (duration as i32);
-        current[1] += s1 * (duration as i32);
-        current[2] += s2 * (duration as i32);
+        let s0 = div_round(target[0] - current[0]);
+        let s1 = div_round(target[1] - current[1]);
+        let s2 = div_round(target[2] - current[2]);
+
+        current[0] = (current[0] + s0 * d).clamp(0, 255 << 4);
+        current[1] = (current[1] + s1 * d).clamp(0, 255 << 4);
+        current[2] = (current[2] + s2 * d).clamp(0, 255 << 4);
 
         transitions.push(Transition {
             slope: (s0 as i8, s1 as i8, s2 as i8),

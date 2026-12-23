@@ -1,324 +1,194 @@
 <div align="center">
 
-# ⚡ rrgb
+# rrgb
 
-**High-performance, memory-safe Linux RGB driver & modern Libadwaita GUI engineered in 100% Rust for MSI & gaming laptops.**
+**Universal, ultra-fast Rust RGB keyboard controller & native Libadwaita GUI for Linux.**
 
 [![CI](https://github.com/MikhaelCat/r-rgb/actions/workflows/ci.yml/badge.svg)](https://github.com/MikhaelCat/r-rgb/actions)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![Rust Version](https://img.shields.io/badge/rust-1.75%2B-orange.svg)](https://www.rust-lang.org)
 [![Platform](https://img.shields.io/badge/platform-linux-lightgrey.svg)]()
-[![Presets](https://img.shields.io/badge/effects-50%20hardware%20presets-purple.svg)]()
-[![Latency](https://img.shields.io/badge/scene%20gen-3.6µs-brightgreen.svg)]()
-[![GTK4 / Libadwaita](https://img.shields.io/badge/GUI-Native%20GTK4%20%2B%20Adwaita-blue.svg)]()
-[![Security Audit](https://img.shields.io/badge/security%20audit-0%20vulnerabilities-brightgreen.svg)]()
+[![Backends](https://img.shields.io/badge/backends-10%20universal-success.svg)](#-universal-keyboard-support)
+[![Presets](https://img.shields.io/badge/effects-50%20presets-purple.svg)](#-50-lighting-presets)
+[![GTK4 / Libadwaita](https://img.shields.io/badge/GUI-Native%20GTK4%20%2B%20Adwaita-blue.svg)](#-native-adwaita-gui)
 
-*Engineered specifically for MSI laptops equipped with Per-Key RGB keyboards, front panoramic Aurora Lightbars, and illuminated Dragon logos.*
+*One tiny 2.7 MB Rust binary for SteelSeries, MSI, Razer, Logitech, Corsair, Wooting, QMK/VIA/Vial, Linux Sysfs laptop backlights, and **1,000+ OpenRGB keyboards** — with 0% idle CPU on hardware-offloaded devices.*
 
-[Features](#-key-features) • [Installation](#-multi-distribution-installation) • [Hardware Diagnostics](#-hardware-diagnostics) • [50 Lighting Presets](#-complete-50-hardware-presets-catalog) • [GUI Control Center](#-native-adwaita-gui) • [CLI Reference](#-command-line-reference) • [Architecture](#-architecture--benchmarks) • [Russian Guide (Руководство)](MSI_Подсветка_Команды.md)
+<br>
+
+![rrgb v2.0 animated keyboard demo](assets/demo-keyboard.svg)
+
+[Universal Support](#-universal-keyboard-support) • [Features](#-highlights) • [Presets Gallery](#-presets-gallery) • [Install](#-installation) • [CLI & Terminal Preview](#-cli-reference) • [Native GUI](#-native-adwaita-gui) • [Architecture](#-architecture) • [RU Guide](MSI_Подсветка_Команды.md)
 
 ---
 
 </div>
 
-## 🌟 Key Features
+## Universal Keyboard Support
 
-- **🚀 Ultra-Low Latency & Microsecond Precision:** Written in pure, memory-safe Rust with zero interpreter or Python overhead. Scene compilation executes in **~3.6 microseconds**; packet serialization to hardware in **~6.0 microseconds** (up to 50x faster than legacy tools).
-- **🔒 Zero Background Host CPU Usage:** Pre-interpolated transitions are compiled into native hardware feature packets and committed directly onto the onboard hardware microcontroller. Once uploaded, `rrgb` immediately terminates with **0% background CPU consumption**.
-- **🌈 Dual-Controller Multi-Zone Architecture:** Seamlessly controls **both** the Per-Key RGB keyboard (`KLC 1038:1122`) and the chassis Aurora Lightbar & Dragon shield logo (`ALC 1038:1161`). Supports both synchronized mirroring and independent custom color zoning.
-- **🎨 50 Completely Unique Hardware Presets:** Meticulously designed lighting profiles across Core, Sci-Fi, Nature, Space, Ambient, Tactical, and Chromatic Harmonies — every effect features an individual color palette, spatial vectors, or zone-mapped key clusters.
-- **🖥️ Native Libadwaita GUI (`rrgb gui`):**
-  - **Live Animated Canvas Preview:** Real-time 30 FPS rendering engine with physical wave propagation, keycap borders, and multi-segment Lightbar representation.
-  - **Live Audio Spectrum Equalizer:** Integrated real-time audio visualization with 16-band energy spectrum across keys and reactive lightbar bounce.
-  - **Dedicated Lock-Free Worker Thread:** Non-blocking hardware dispatch queue with intelligent 30ms debouncing eliminates bus lock contention (`flock`) and guarantees fluid, freeze-free rapid preset switching.
-  - **Runtime Localization (RU/EN):** Instant dynamic language switching saved persistently to your configuration.
-  - **User Profiles & Pinned Favorites:** Save custom presets to `~/.config/rrgb/profiles.json` and pin frequent effects with one-click star icons.
-  - **Thermal-Reactive Mode:** Dynamically synchronizes real-time CPU/GPU temperatures into color heatmaps.
-- **🐚 Comprehensive Shell Auto-Completions:** Native completions for Bash, Zsh, and Fish via `rrgb completions <shell>` with intelligent context-aware suggestions for all 50 effect names, directions, and color arguments.
-- **🛡️ Battle-Tested Reliability & Safety:** Audited with `cargo audit` (0 vulnerabilities), Criterion micro-benchmarks, and continuous 20,000-cycle memory stability stress tests in GitHub Actions CI with AddressSanitizer (ASan).
+`rrgb` v2.0 uses a clean, trait-based **10-backend architecture** with zero extra runtime dependencies:
 
----
-
-## 💻 Supported Hardware
-
-`rrgb` communicates directly with Linux kernel HID endpoints (`/dev/hidraw*` via standard `ioctl(HIDIOCSFEATURE)`):
-
-| Controller Type | Vendor ID | Product ID | Description / Hardware Scope |
+| Backend | Hardware / Brands | Protocol | Capabilities |
 | :--- | :--- | :--- | :--- |
-| **KLC Keyboard** | `0x1038` | `0x1122` | Per-Key RGB Keyboard (MSI Raider GE75, GE76, GE78, 18 HX AI, Titan 18 HX, Stealth series) |
-| **KLC Keyboard (Gen 2)** | `0x1038` | `0x113A` | Modern Per-Key RGB Keyboard revisions |
-| **ALC Lightbar / Logo** | `0x1038` | `0x1161` | Front Panoramic Lightbar (Aurora) & Rear Illuminated Dragon Shield Logo |
-| **MSI 3-Zone Controller** | `0x1770` | `0xFF00` | Classic 3-Zone backlit gaming keyboards |
+| **`steelseries`** | SteelSeries / MSI Per-Key RGB laptops (`1038:1122`..`113C`) | Native 524-byte HID feature reports | Per-Key, MCU-Effects (0% CPU), Live-Stream |
+| **`steelseries-alc`** | MSI Aurora Front Lightbar & Dragon Shield Logo (`1038:1161`, `1162`) | Native ALC `0x0C` / `0x0E` reports | 6-Zone, Independent Color, Live-Stream |
+| **`msi-3zone`** | MSI Gaming 3-Zone laptops (`1770:FF00`) | Native 8-byte SteelSeries/MSI HID | 3-Zone, Live-Stream |
+| **`razer`** | Razer Chroma keyboards & Blade laptops (`1532:*`) | Native 90-byte HID + XOR CRC | Static / Breathing / Spectrum / Wave / Reactive |
+| **`logitech`** | Logitech G-Series (`G915`, `G815`, `G910`, `G810`, `G Pro`, `G512`, `G513`, `G213`, ...) | Native 20-byte HID++ 2.0 (`0x8071`/`0x8070` & G213 5-Zone) | 1-Zone / 5-Zone, MCU-Effects, Live-Stream |
+| **`corsair`** | Corsair RGB (`K55`, `K65`, `K68`, `K70`, `K95`, `K100`, `Strafe`) | Native 64-byte Legacy & Bragi HID | Per-Key, Live-Stream |
+| **`wooting`** | Wooting Analog RGB (`One`, `Two`, `Two HE`, `60HE`, `60HE+`, `80HE`, `UwU`) | Native `0xD0 0xDA` RGB565 feature reports | Per-Key, Live-Stream |
+| **`qmk-via`** | **Any** QMK / VIA / Vial board (Keychron, Glorious, Akko, MonsGeek, NuPhy, ZSA, custom) | Auto-detected via HID descriptor `0xFF60:0x61` | RGB Matrix + RGBLight HSV & built-in effects |
+| **`sysfs`** | ASUS, Dell, ThinkPad, System76, Tuxedo, HP Omen, Acer, Apple, ChromeOS, Samsung, LG | `/sys/class/leds/*kbd_backlight*` | Monochrome brightness & multicolor `multi_intensity` (`multi_index`-aware) |
+| **`openrgb`** | **1,000+ keyboards** (HyperX, Ducky, Redragon, Roccat, Cooler Master, Gigabyte, ASUS Aura, ...) | Pure-Rust zero-dependency OpenRGB SDK TCP (`127.0.0.1:6742`) | Per-Key / Multi-Zone Live-Stream |
 
-*Have a custom or unlisted device revision? Run `rrgb check` to perform automated probing of all connected hardware endpoints.*
+> Run `rrgb check` anytime to inspect all `/dev/hidraw*` nodes (with interface & HID usage page), kernel sysfs LEDs, OpenRGB SDK reachability, and audio tools.
 
 ---
 
-## 📦 Multi-Distribution Installation
+## Highlights
+
+- **Universal Multi-Backend Engine:** Auto-discovers every connected keyboard & lightbar across native HID, kernel sysfs, and OpenRGB SDK — or target one explicitly with `--backend <name>`.
+- **Zero-Blocker Hardware Offload:** On SteelSeries KLC/ALC, Razer, and QMK/VIA keyboards, animations compile directly onto the onboard microcontroller (**0% host CPU**).
+- **Smart Background Daemon (`rrgb daemon`):** Sleeps completely idle at 0% CPU for MCU-offloaded keyboards and streams smooth animations (configurable FPS) for software-driven boards (OpenRGB, MSI 3-Zone, multicolor sysfs).
+- **Real 16-Band FFT Audio Visualizer (`rrgb audio`):** Pure-Rust radix-2 Cooley-Tukey FFT with Hann windowing, logarithmic frequency bands (45 Hz sub-bass → 10 kHz treble), adaptive AGC, and clean PipeWire/PulseAudio teardown — works across **all** backends.
+- **24-bit Terminal Live Preview (`rrgb preview`):** Preview any of the 50 presets directly inside your terminal in truecolor ANSI before applying!
+- **Atomic Config & Profiles:** Crash-safe atomic JSON writes, shorthand hex (`#f0a`), named colors (`cyan`, `amber`, `red`, `off`), and full CLI + GUI profile management.
+- **Native GTK4 / Libadwaita GUI (`rrgb gui`):** Connected devices banner, 30 FPS live preview canvas, persistent single-thread worker (no UI lag, no audio thread storms), RU/EN live localization, independent lightbar zone control, and smart CPU thermal-reactive mode.
+- **Battle-Tested:** Zero `clippy -D warnings` issues, `rustfmt`-clean, AddressSanitizer CI, 20,000-cycle memory stress test, and unit tests covering every backend protocol & FFT frequency separation.
+
+---
+
+## Installation
 
 ### Arch Linux / CachyOS / Manjaro
-Install via `makepkg` using the repository [`PKGBUILD`](PKGBUILD):
 ```bash
 git clone https://github.com/MikhaelCat/r-rgb.git
 cd r-rgb
 makepkg -si
 ```
-*(Or build directly with `cargo build --release`)*
 
-### Ubuntu / Debian / Pop!_OS / Linux Mint
+### Ubuntu / Debian / Fedora / openSUSE
+Install build deps (`libgtk-4-dev libadwaita-1-dev` on Debian/Ubuntu, `gtk4-devel libadwaita-devel` on Fedora/openSUSE), then:
 ```bash
-sudo apt update && sudo apt install -y git build-essential curl libgtk-4-dev libadwaita-1-dev
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-source $HOME/.cargo/env
-
 git clone https://github.com/MikhaelCat/r-rgb.git
 cd r-rgb
 sudo ./install.sh
 ```
 
-### Fedora / RHEL / AlmaLinux
-```bash
-sudo dnf install -y git gcc cargo rust gtk4-devel libadwaita-devel
-git clone https://github.com/MikhaelCat/r-rgb.git
-cd r-rgb
-sudo ./install.sh
-```
-
-### openSUSE (Tumbleweed / Leap)
-```bash
-sudo zypper install -y git gcc cargo rust gtk4-devel libadwaita-devel
-git clone https://github.com/MikhaelCat/r-rgb.git
-cd r-rgb
-sudo ./install.sh
-```
-
-### Universal Build & Direct Installation
-```bash
-git clone https://github.com/MikhaelCat/r-rgb.git
-cd r-rgb
-cargo build --release
-sudo install -m 755 target/release/rrgb /usr/local/bin/rrgb
-sudo install -m 644 packaging/50-rrgb.rules /etc/udev/rules.d/50-rrgb.rules
-sudo udevadm control --reload && sudo udevadm trigger
-```
+This installs `/usr/local/bin/rrgb`, shell completions (bash/zsh/fish), udev rules (`packaging/50-rrgb.rules`), and systemd boot/resume restore units.
 
 ---
 
-## 🖥️ Native Adwaita GUI
+## CLI Reference
 
-Launch the native graphical control center:
 ```bash
-rrgb gui
+# Diagnostics & Discovery
+rrgb status                                   # Active devices, capabilities & current config
+rrgb check                                    # Full HID / usage-page / sysfs / OpenRGB / audio audit
+rrgb effects                                  # List all 50 presets grouped by category
+
+# Lighting Control (supports hex, #rgb, and named colors like cyan, amber, purple)
+rrgb on | off
+rrgb set aurora -s 60 -d right
+rrgb set static -c "#0ff" -b 80
+rrgb set wave -c cyan --bar-color gold        # Independent keyboard & lightbar colors
+rrgb set cyberpunk --backend openrgb          # Target a specific backend
+rrgb set static -c red --save-only            # Save config with no device attached
+
+# Brightness (relative, absolute, keywords)
+rrgb brightness                               # Print current brightness
+rrgb brightness -10                           # Decrease by 10%
+rrgb brightness +15                           # Increase by 15%
+rrgb brightness 75 | up | down | max | min | toggle
+
+# Profiles
+rrgb profile list
+rrgb profile save gaming
+rrgb profile load gaming
+rrgb profile delete gaming
+
+# Live Modes & Utilities
+rrgb preview aurora                           # 24-bit ANSI live preview in terminal
+rrgb audio                                    # Real-time 16-band FFT audio equalizer
+rrgb daemon --fps 24                          # Smart daemon (0% CPU idle on MCU devices)
+rrgb gui                                      # Launch native GTK4 / Libadwaita GUI
+rrgb completions zsh > ~/.zsh/completions/_rrgb
 ```
 
-- **Zero-Latency Launch:** Native compiled Rust + GTK4 / Libadwaita without slow runtimes.
-- **Real-Time Visualizer:** Interactive canvas displaying animated keycaps, ScrollLock, and 24-segment panoramic Lightbar.
-- **Multi-Zone Decoupling:** Toggle independent zone control to isolate the front lightbar & dragon logo with custom hues.
-- **Dynamic Localization:** Switch interface language between Russian (RU) and English (EN) at runtime.
-- **Thermal Sync:** Real-time polling of hardware thermal sensors for gradient temperature visualization.
+### Using OpenRGB for 1,000+ Keyboards
+1. Start OpenRGB with the SDK Server enabled (`openrgb --server` or **SDK Server** tab in OpenRGB).
+2. Run `rrgb check` — OpenRGB keyboards appear automatically as `[OpenRGB SDK] ...`.
+3. Use `rrgb set`, `rrgb daemon`, `rrgb audio`, or `rrgb gui` just like any native keyboard!
 
 ---
 
-## 🎨 Complete 50 Hardware Presets Catalog
+## Native Adwaita GUI
 
-`rrgb` provides **50 unique hardware animation presets** offloaded onto the hardware microcontroller:
-
-### 1. Core & Classics (7 Presets)
-| Preset | Description | Customizable Options |
-| :--- | :--- | :--- |
-| `static` | Solid static color across all keys, lightbar, and dragon logo | Color, Brightness |
-| `breathing` | Smooth breathing pulse of the chosen color | Color, Speed, Brightness |
-| `spectrum` | Synchronized chromatic rainbow cycle across all LEDs | Speed, Brightness |
-| `rainbow` | Continuous spectrum wave propagating across zones | Speed, Brightness, Direction |
-| `wave` | Unidirectional sweeping pulse of custom color | Color, Speed, Brightness, Direction |
-| `starlight` | Gentle random twinkling stars in deep space | Color, Speed, Brightness |
-| `reactive` | Keys illuminate dynamically upon keystrokes | Color, Highlight, Speed, Brightness |
-
-### 2. Cyberpunk, Sci-Fi & Digital (8 Presets)
-| Preset | Description | Default Direction |
-| :--- | :--- | :--- |
-| `cyberpunk` | Electrifying contrast of cyber yellow and neon cyan | `right` |
-| `matrix` | Iconic digital cyber glyph rain descending downwards | `down` |
-| `neon` | Retro 80s outrun wave transitioning hot pink to cyan | `right` |
-| `vaporwave` | Dreamy nostalgic pastel gradients of violet and peach | `right` |
-| `glitch` | Jittery chromatic cyber distortion across split clusters | Strobe |
-| `tron` | Clean high-contrast digital laser grid in cyan and white | `right` |
-| `quantum` | Pulsating subatomic particles oscillating through indigo and teal | `out` |
-| `overclock` | High-temperature digital redline glow racing through the traces | `right` |
-
-### 3. Nature & Atmospheric Elements (9 Presets)
-| Preset | Description | Default Dynamics |
-| :--- | :--- | :--- |
-| `fire` | Warm flickering embers and rising fire flames | Ember flicker |
-| `aurora` | Mystic ethereal northern lights in cyan, green and purple | `right` wave |
-| `ocean` | Underwater sea depth swell transitioning aquamarine to sapphire | `out` wave |
-| `magma` | Molten volcanic lava glow slowly rolling across the chassis | `down` wave |
-| `blizzard` | Icy polar crystalline whites, pale cyans and frosty blues | `down` wave |
-| `toxic` | Radioactive acid lime green and sulfur yellow surging wave | `out` surge |
-| `sakura` | Delicate spring cherry blossom petaline pinks and white breeze | `right` breeze |
-| `lightning` | Electric high-voltage lightning flashes through dark stormy skies | Lightning strobe |
-| `forest` | Organic lush woodland emerald, pine and mossy shadows | `in` canopy |
-
-### 4. Astronomy & Deep Cosmos (7 Presets)
-| Preset | Description | Dynamics |
-| :--- | :--- | :--- |
-| `nebula` | Deep galactic interstellar dust clouds of magenta and indigo | `right` flow |
-| `solar` | Coronal mass ejection of brilliant solar gold, amber and white | `out` blast |
-| `galaxy` | Starry spiral arm revolving through deep midnight violet and cyan | `out` spiral |
-| `supernova` | Blinding white cosmic burst decaying into radiant violet and orange | `out` burst |
-| `eclipse` | Pure dark totality ringed by a glowing golden corona wave | `out` corona |
-| `void` | Hypnotic inward cosmic vortex spiral twisting into a pitch-black abyss | `in` vortex |
-| `meteor` | Incandescent shooting stars streaking across a pitch-black matrix | `down` streak |
-
-### 5. Mood, Chill & Ambient (7 Presets)
-| Preset | Description | Dynamics |
-| :--- | :--- | :--- |
-| `sunset` | Vibrant tropical gradient of ruby red, tangerine and violet | `left` swell |
-| `firefly` | Enchanted nocturnal fireflies gently drifting across dark grass | Random drift |
-| `candle` | Intimate and gentle warm golden candle flicker in the dark | Candle flicker |
-| `dusk` | Serene gradient of dusky periwinkle, lavender and deep navy | `right` drift |
-| `emerald` | Deep oceanic jade flowing gently into sparkling seafoam | `right` flow |
-| `amethyst` | Crystalline royal violet shimmering into magenta facets | `right` shimmer |
-| `golden` | Warm amber sunbeams washing over the landscape at sunset | `right` wash |
-
-### 6. Tactical, Action & Dynamic (6 Presets)
-| Preset | Description | Dynamics |
-| :--- | :--- | :--- |
-| `stealth` | Covert military night-vision HUD (olive background, illuminated WASD/arrows) | Tactical HUD |
-| `police` | Tactical alternating high-frequency red/blue strobe | Dual cluster |
-| `pulse` | Cardiogram double pulse with sharp decay | Heartbeat |
-| `disco` | High-energy multi-zone club strobe dance floor | Strobe matrix |
-| `siren` | Rotating heavy hazard warning light across left and right clusters | Rotating beacon |
-| `sonar` | Concentric ping pulses expanding outwards from the center | `out` pulse |
-
-### 7. Exotic Chromatic Harmonies (6 Presets)
-| Preset | Description | Dynamics |
-| :--- | :--- | :--- |
-| `lavender` | Gentle swaying violet blooms under soft silver skies | `right` wave |
-| `inferno` | Raging aggressive wall of deep crimson, scarlet and gold flame | `up` wave |
-| `cotton` | Sweet pastel baby blue, powder pink and soft marshmallow white | `right` wave |
-| `citrus` | Zesty lemon yellow, lime green and juicy blood orange splash | `right` splash |
-| `monochrome`| Silky monochrome ripple from pitch black through pure sterling white | `right` wave |
-| `mirage` | Shimmering desert sand dunes blending gold, copper and turquoise oasis | `right` wave |
+Launch with `rrgb gui`:
+- **Connected Devices Banner:** Live list of all matched backends, capability badges, and permissions with one-click Refresh.
+- **Real-Time Canvas Preview:** Smooth 30 FPS rendering matching hardware brightness exactly (with 24-segment front lightbar).
+- **Audio & Thermal Sync:** Real FFT spectrum visualizer and auto-detected CPU temperature sensor (`x86_pkg_temp` / `k10temp` / `coretemp` / `zenpower`) that restores your original color on disable.
+- **Profiles & Favorites:** Safe Save/Load/Delete syncing every control without resetting active settings.
+- **Dynamic Localization:** Instant Russian (RU) / English (EN) switching persisted to config.
 
 ---
 
-## ⌨️ Command-Line Reference
+## Presets Gallery
 
-```bash
-# Basic Power & Control
-rrgb on                                  # Enable lighting
-rrgb off                                 # Disable lighting
-rrgb status                              # Print active mode, brightness and hardware paths
-rrgb effects                             # List all 50 available hardware presets
-rrgb gui                                 # Launch the native GTK4/Adwaita GUI
-rrgb audio                               # Live audio spectrum visualizer (PipeWire / PulseAudio)
+*Rendered directly from `rrgb`'s own `Simulator::render_frame()` engine (`cargo run --example gen_docs_svg`):*
 
-# Shell Completions (Bash, Zsh, Fish)
-rrgb completions bash > ~/.local/share/bash-completion/completions/rrgb
-rrgb completions zsh  > ~/.zsh/completions/_rrgb
-rrgb completions fish > ~/.config/fish/completions/rrgb.fish
-
-# High-Performance Hardware Effects
-rrgb set cyberpunk -s 50 -d right        # Cyberpunk 2077 neon yellow/cyan flow
-rrgb set nebula -s 40 -d right           # Deep galactic cosmic nebula
-rrgb set blizzard -s 50 -d down          # Polar crystalline ice storm
-rrgb set toxic -s 60 -d out              # Acidic biohazard surge
-rrgb set sakura -s 35 -d right           # Japanese cherry blossom petaline flow
-rrgb set lightning -s 70                 # Electric thunderbolt flashing
-rrgb set void -s 45 -d in                # Cosmic deep void inward vortex
-rrgb set stealth                         # Covert military night-vision HUD
-
-# Solid Colors & Custom Wave
-rrgb set static -c 00ffff                # Cyber Cyan
-rrgb set static -c ff0055                # Hot Pink
-rrgb set wave -c 00ffa0 -s 50 -d right   # Custom teal wave
-```
-
-### Options & Parameter Flags
-
-| Flag | Parameter | Values | Description |
-| :--- | :--- | :--- | :--- |
-| `-c`, `--color` | Hex Color | `ff0000`, `00ffff` | Primary accent color |
-| `--highlight` | Hex Color | `ffffff`, `00ff00` | Keystroke reaction color (for `reactive`) |
-| `-s`, `--speed` | Integer | `0` to `100` | Hardware transition speed percentage |
-| `-b`, `--brightness` | Integer | `0` to `100` | Overall illumination brightness percentage |
-| `-d`, `--direction` | String | `right`, `left`, `up`, `down`, `out`, `in` | Direction of spatial wave propagation |
-| `--wave-size` | Integer | `0` to `100` | Spatial wavelength scale |
+![rrgb animated presets gallery](assets/presets-gallery.svg)
 
 ---
 
-## 🔍 Hardware Diagnostics
+## 50 Lighting Presets
 
-To verify your controllers and check hardware visibility:
+7 curated categories:
+- **Core (7):** `static`, `breathing`, `spectrum`, `rainbow`, `wave`, `starlight`, `reactive`
+- **Sci-Fi (8):** `cyberpunk`, `matrix`, `neon`, `vaporwave`, `glitch`, `tron`, `quantum`, `overclock`
+- **Nature (9):** `fire`, `aurora`, `ocean`, `magma`, `blizzard`, `toxic`, `sakura`, `lightning`, `forest`
+- **Space (7):** `nebula`, `solar`, `galaxy`, `supernova`, `eclipse`, `void`, `meteor`
+- **Ambient (7):** `sunset`, `firefly`, `candle`, `dusk`, `emerald`, `amethyst`, `golden`
+- **Tactical (6):** `stealth`, `police`, `pulse`, `disco`, `siren`, `sonar`
+- **Harmonies (6):** `lavender`, `inferno`, `cotton`, `citrus`, `monochrome`, `mirage`
 
-```bash
-rrgb check
-```
+Run `rrgb effects` for the complete categorized catalog with customizable flags.
+
+---
+
+## Architecture
 
 ```text
-=== rrgb Hardware Diagnostics ===
-[+] Successfully matched 2 RGB controller(s):
-    -> Per-Key RGB Keyboard (MSI) [1038:1122] at /dev/hidraw3
-    -> Front Lightbar / Logo (MSI) [1038:1161] at /dev/hidraw5
-
-=== All System HID Candidates (/dev/hidraw*) ===
-[MATCHED] Per-Key RGB Keyboard | ID: 1038:1122 at /dev/hidraw3
-[MATCHED] Front Lightbar / Logo | ID: 1038:1161 at /dev/hidraw5
-[  SKIP  ] Logitech M350        | ID: 046d:4080 at /dev/hidraw2
+                    ┌──────────────────────────────────────────┐
+                    │         rrgb v2.0 (CLI / GUI / Daemon)   │
+                    │    50 Presets · FFT Audio · ANSI Prev    │
+                    └────────────────────┬─────────────────────┘
+                                         │
+                          Scene (MCU) / RgbFrame (Stream)
+                                         │
+                    ┌────────────────────▼─────────────────────┐
+                    │        BackendManager (RgbBackend)       │
+                    └─┬─────┬─────┬──────┬──────┬──────┬───────┘
+                      │     │     │      │      │      │
+          ┌───────────┘     │     │      │      │      └──────────────┐
+          ▼                 ▼     ▼      ▼      ▼                     ▼
+  SteelSeries KLC/ALC   MSI 3Z  Razer  Logi  Corsair/Wooting   QMK/VIA · Sysfs · OpenRGB
+     (524B HID)          (8B)   (90B) (HID++) (64B / 0xD0DA)    (0xFF60 / LED / TCP 6742)
 ```
 
 ---
 
-## ⚡ Architecture & Micro-Benchmarks
+## Development & Verification
 
-```
-   ┌────────────────────────────────────────────────────────┐
-   │                  rrgb CLI & Native GUI                 │
-   │      (Real-Time Simulator, Threaded Worker Queue)      │
-   └───────────────┬────────────────────────┬───────────────┘
-                   │                        │
-       524-byte Feature Reports  64-byte Output Reports
-                   │                        │
-                   ▼                        ▼
-       ┌──────────────────────┐  ┌──────────────────────┐
-       │   KLC Keyboard MCU   │  │   ALC Lightbar & Logo│
-       │     VID: 0x1038      │  │     VID: 0x1038      │
-       │     PID: 0x1122      │  │     PID: 0x1161      │
-       └──────────────────────┘  └──────────────────────┘
-                   │                        │
-                   └───────────┬────────────┘
-                               ▼
-                    Hardware LED Rendering
-                 (0% CPU overhead on the host)
-```
-
-Micro-benchmarked using **Criterion.rs** on AMD / Intel Linux platforms:
-- **Scene Assembly Latency:** `3.64 µs` (static) to `4.47 µs` (aurora/complex wave).
-- **HID Packet Serialization:** `6.00 µs`.
-- **Memory Consumption:** `< 3.2 MB RSS` with zero memory leaks across 20,000 continuous switching iterations.
-
-Run verification suite locally:
 ```bash
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
 cargo test
-cargo test --test memory_leak_test   # 20,000 continuous cycle stress test
-cargo bench                          # Criterion micro-benchmarks
-cargo audit                          # RustSec security advisory vulnerability scan
+cargo bench
 ```
 
 ---
 
-## 🛡️ License
+## License
 
-Licensed under either of:
-
-- **MIT License** ([LICENSE-MIT](LICENSE-MIT))
-- **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE))
-
-at your option.
-
----
-
-<div align="center">
-<sub>Engineered with precision for the Linux gaming community. Maintained by <a href="https://github.com/MikhaelCat">MikhaelCat</a>.</sub>
-</div>
+Dual-licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at your option.

@@ -1,0 +1,113 @@
+//! MSI / SteelSeries legacy 3-Zone laptop keyboard backend (VID 0x1770, PID 0xFF00).
+//!
+//! Uses the real 8-byte SteelSeries/MSI HID feature report protocol instead of
+//! the 524-byte per-key KLC protocol.
+
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::io::AsRawFd;
+
+use nix::ioctl_readwrite_bad;
+
+use crate::backends::{BackendKind, Capabilities, DiscoveredDevice, HidEntry, RgbBackend};
+use crate::effects::{RgbFrame, Scene, Simulator};
+use crate::settings::Settings;
+
+pub const MSI_3ZONE_VID: u16 = 0x1770;
+pub const MSI_3ZONE_PID: u16 = 0xFF00;
+pub const PACKET_SIZE: usize = 8;
+
+const HIDIOCSFEATURE_8: u64 = (3u64 << 30) | ((PACKET_SIZE as u64) << 16) | (0x48 << 8) | 0x06;
+ioctl_readwrite_bad!(hidiocsfeature_8, HIDIOCSFEATURE_8, [u8; PACKET_SIZE]);
+
+/// Build an 8-byte MSI 3-zone color packet.
+/// `region`: 1 = left, 2 = middle, 3 = right.
+pub fn color_packet(region: u8, color: (u8, u8, u8)) -> [u8; PACKET_SIZE] {
+    [0x01, 0x02, 0x42, region, color.0, color.1, color.2, 0xEC]
+}
+
+/// Build an 8-byte MSI 3-zone mode commit packet.
+/// Modes: 0 = disable, 1 = normal/static, 2 = gaming (left only), 3 = breathe, 4 = demo, 5 = wave.
+pub fn mode_packet(mode: u8) -> [u8; PACKET_SIZE] {
+    [0x01, 0x02, 0x41, mode, 0x00, 0x00, 0x00, 0xEC]
+}
+
+pub fn match_entry(entry: &HidEntry) -> Option<DiscoveredDevice> {
+    if entry.bus != 0x03 || entry.vendor_id != MSI_3ZONE_VID || entry.product_id != MSI_3ZONE_PID {
+        return None;
+    }
+
+    Some(DiscoveredDevice {
+        backend: BackendKind::Msi3Zone,
+        path: entry.dev_path.clone(),
+        vendor_id: entry.vendor_id,
+        product_id: entry.product_id,
+        name: "MSI 3-Zone Gaming Keyboard".to_string(),
+        capabilities: Capabilities {
+            per_key: false,
+            zones: 3,
+            hardware_effects: false,
+            direct_frames: true,
+            color: true,
+            is_lightbar: false,
+        },
+        writable: entry.writable,
+        meta: String::new(),
+    })
+}
+
+pub struct Msi3ZoneBackend {
+    file: File,
+    info: DiscoveredDevice,
+}
+
+impl Msi3ZoneBackend {
+    pub fn open(info: DiscoveredDevice) -> io::Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_CLOEXEC)
+            .open(&info.path)?;
+        Ok(Self { file, info })
+    }
+
+    fn send(&mut self, mut pkt: [u8; PACKET_SIZE]) -> io::Result<()> {
+        let res = unsafe { hidiocsfeature_8(self.file.as_raw_fd(), &mut pkt) };
+        if res.is_err() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+impl RgbBackend for Msi3ZoneBackend {
+    fn info(&self) -> &DiscoveredDevice {
+        &self.info
+    }
+
+    fn apply_scene(&mut self, scene: &Scene, settings: &Settings) -> io::Result<()> {
+        if !settings.enabled {
+            return self.send(mode_packet(0));
+        }
+
+        let sim = Simulator::new(scene.clone());
+        let frame = sim.render_frame(0.0);
+        self.apply_frame(&frame)?;
+
+        // Also select hardware mode hint for single-shot non-daemon usage
+        let mode = match settings.effect.as_str() {
+            "breathing" | "pulse" => 3,
+            "wave" | "rainbow" | "spectrum" => 5,
+            _ => 1,
+        };
+        self.send(mode_packet(mode))
+    }
+
+    fn apply_frame(&mut self, frame: &RgbFrame) -> io::Result<()> {
+        self.send(color_packet(1, frame.zones_3[0]))?;
+        self.send(color_packet(2, frame.zones_3[1]))?;
+        self.send(color_packet(3, frame.zones_3[2]))?;
+        self.send(mode_packet(1))
+    }
+}

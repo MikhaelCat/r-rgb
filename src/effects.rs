@@ -539,16 +539,111 @@ pub struct Scene {
     pub keys: HashMap<u8, Key>,
 }
 
-fn scale_color(rgb: (u8, u8, u8), brightness: f32) -> (u8, u8, u8) {
+/// Universal rendered RGB frame usable by every backend:
+/// per-key keyboards, 3-zone laptops, 6-zone ALC lightbars, OpenRGB LED strips,
+/// and single-zone/monochrome kernel sysfs backlights.
+#[derive(Debug, Clone)]
+pub struct RgbFrame {
+    pub keys: HashMap<u8, (u8, u8, u8)>,
+    pub zones_3: [(u8, u8, u8); 3],
+    pub alc_zones: [(u8, u8, u8); 6],
+    pub average: (u8, u8, u8),
+}
+
+impl RgbFrame {
+    /// Solid single-color frame across all zones and keys.
+    pub fn solid(color: (u8, u8, u8)) -> Self {
+        let mut keys = HashMap::new();
+        for k in layout::get_keys() {
+            keys.insert(k.code, color);
+        }
+        Self {
+            keys,
+            zones_3: [color; 3],
+            alc_zones: [color; 6],
+            average: color,
+        }
+    }
+
+    /// Sample a color along the normalized horizontal axis `x` in `0.0..=1.0`.
+    pub fn sample_normalized(&self, x: f32) -> (u8, u8, u8) {
+        let x = x.clamp(0.0, 1.0);
+        if x < 1.0 / 3.0 {
+            let t = x * 3.0;
+            lerp_rgb(self.zones_3[0], self.zones_3[1], t)
+        } else if x < 2.0 / 3.0 {
+            let t = (x - 1.0 / 3.0) * 3.0;
+            lerp_rgb(self.zones_3[1], self.zones_3[2], t)
+        } else {
+            self.zones_3[2]
+        }
+    }
+
+    /// Perceived luminance in `0.0..=1.0` (Rec. 709) for monochrome keyboard backlights.
+    pub fn luminance(&self) -> f32 {
+        let (r, g, b) = self.average;
+        (0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32) / 255.0
+    }
+}
+
+fn lerp_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
+    let t = t.clamp(0.0, 1.0);
     (
-        ((rgb.0 as f32) * brightness).round() as u8,
-        ((rgb.1 as f32) * brightness).round() as u8,
-        ((rgb.2 as f32) * brightness).round() as u8,
+        (a.0 as f32 + (b.0 as f32 - a.0 as f32) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (a.1 as f32 + (b.1 as f32 - a.1 as f32) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (a.2 as f32 + (b.2 as f32 - a.2 as f32) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+    )
+}
+
+fn scale_color(rgb: (u8, u8, u8), brightness: f32) -> (u8, u8, u8) {
+    let b = if brightness.is_finite() {
+        brightness.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    (
+        ((rgb.0 as f32) * b).round().clamp(0.0, 255.0) as u8,
+        ((rgb.1 as f32) * b).round().clamp(0.0, 255.0) as u8,
+        ((rgb.2 as f32) * b).round().clamp(0.0, 255.0) as u8,
     )
 }
 
 fn period(speed: f32, slow: f32, fast: f32) -> f32 {
-    slow * (fast / slow).powf(speed)
+    let s = if speed.is_finite() {
+        speed.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    slow * (fast / slow).powf(s)
+}
+
+/// Ensure ALC lightbar & dragon logo zone IDs (0..=5) are always populated
+/// from representative keyboard positions so every preset animates the lightbar too.
+fn populate_alc_zones(scene: &mut Scene) {
+    let mapping: &[(u8, &[u8])] = &[
+        (0, &[0x1D, 0x04, 0x1A, 0x29]), // Left lightbar (Z / A / W / Esc)
+        (1, &[0x06, 0x0A, 0x2C, 0x0B]), // Center lightbar (C / G / Space / H)
+        (2, &[0x38, 0x28, 0x4F, 0x58]), // Right lightbar (/ / Enter / Right)
+        (3, &[0x2C, 0x0B, 0x1A, 0x04]), // Dragon logo
+        (4, &[0x38, 0x59, 0x28, 0x0E]), // Extended lightbar
+        (5, &[0x0B, 0x0A, 0x2C, 0x06]), // Dragon logo ext
+    ];
+    let fallback = scene.keys.values().next().copied().unwrap_or_default();
+    for &(zid, candidates) in mapping {
+        if !scene.keys.contains_key(&zid) {
+            let chosen = candidates
+                .iter()
+                .find_map(|code| scene.keys.get(code).copied())
+                .unwrap_or(fallback);
+            scene.keys.insert(zid, chosen);
+        }
+    }
 }
 
 fn units(seconds: f32) -> u16 {
@@ -607,6 +702,12 @@ fn make_rainbow(brightness: f32, p: f32) -> Effect {
 }
 
 pub fn build_scene(settings: &Settings) -> Scene {
+    let mut scene = build_scene_inner(settings);
+    populate_alc_zones(&mut scene);
+    scene
+}
+
+fn build_scene_inner(settings: &Settings) -> Scene {
     if !settings.enabled {
         let keys = all_keys_matching(|| Key {
             color: BLACK,
@@ -2205,7 +2306,8 @@ impl Simulator {
             0.0
         };
         let length = protocol::WAVELENGTH_MIN
-            + wave.wavelength * (protocol::WAVELENGTH_MAX - protocol::WAVELENGTH_MIN);
+            + wave.wavelength.clamp(0.0, 1.0)
+                * (protocol::WAVELENGTH_MAX - protocol::WAVELENGTH_MIN);
         let total: u32 = effect.transitions.iter().map(|tr| tr.duration as u32).sum();
         let phase = dx.hypot(dy) / (length * 4.0);
         let signed_phase = if wave.inward { -phase } else { phase };
@@ -2244,5 +2346,118 @@ impl Simulator {
             }
         }
         key.color
+    }
+
+    /// Render a complete universal RGB frame at timestamp `seconds`.
+    pub fn render_frame(&self, seconds: f32) -> RgbFrame {
+        let mut keys_rgb = HashMap::with_capacity(120);
+        let mut sums = [(0u64, 0u64, 0u64); 3];
+        let mut counts = [0u64; 3];
+        let mut total_sum = (0u64, 0u64, 0u64);
+        let mut total_count = 0u64;
+
+        for k in layout::get_keys() {
+            let (r, g, b) = self.color(k.code, seconds);
+            keys_rgb.insert(k.code, (r, g, b));
+
+            let (cx, _) = layout::normalized_center(&k);
+            let zone_idx = if cx < 1.0 / 3.0 {
+                0
+            } else if cx < 2.0 / 3.0 {
+                1
+            } else {
+                2
+            };
+            sums[zone_idx].0 += r as u64;
+            sums[zone_idx].1 += g as u64;
+            sums[zone_idx].2 += b as u64;
+            counts[zone_idx] += 1;
+
+            total_sum.0 += r as u64;
+            total_sum.1 += g as u64;
+            total_sum.2 += b as u64;
+            total_count += 1;
+        }
+
+        let avg = |s: (u64, u64, u64), c: u64| -> (u8, u8, u8) {
+            (
+                s.0.checked_div(c).unwrap_or(0) as u8,
+                s.1.checked_div(c).unwrap_or(0) as u8,
+                s.2.checked_div(c).unwrap_or(0) as u8,
+            )
+        };
+
+        let zones_3 = [
+            avg(sums[0], counts[0]),
+            avg(sums[1], counts[1]),
+            avg(sums[2], counts[2]),
+        ];
+        let average = avg(total_sum, total_count);
+
+        let alc_zone_color = |zid: u8, fallback: (u8, u8, u8)| -> (u8, u8, u8) {
+            if self.scene.keys.contains_key(&zid) {
+                self.color(zid, seconds)
+            } else {
+                fallback
+            }
+        };
+
+        let alc_zones = [
+            alc_zone_color(0, zones_3[0]),
+            alc_zone_color(1, zones_3[1]),
+            alc_zone_color(2, zones_3[2]),
+            alc_zone_color(3, zones_3[1]),
+            alc_zone_color(4, zones_3[2]),
+            alc_zone_color(5, average),
+        ];
+
+        RgbFrame {
+            keys: keys_rgb,
+            zones_3,
+            alc_zones,
+            average,
+        }
+    }
+
+    /// Render a 24-bit ANSI truecolor preview of the keyboard layout for terminals.
+    pub fn render_ansi_preview(&self, seconds: f32) -> String {
+        let frame = self.render_frame(seconds);
+        let cols: usize = 58;
+        let rows: usize = 6;
+        let mut grid = vec![vec![(24u8, 24u8, 28u8); cols]; rows];
+
+        for k in layout::get_keys() {
+            let color = frame.keys.get(&k.code).copied().unwrap_or(BLACK);
+            let x0 = ((k.x / layout::WIDTH) * cols as f32).floor() as usize;
+            let x1 = (((k.x + k.w) / layout::WIDTH) * cols as f32)
+                .ceil()
+                .min(cols as f32) as usize;
+            let y0 = ((k.y / layout::HEIGHT) * rows as f32)
+                .floor()
+                .min((rows - 1) as f32) as usize;
+            for cell in &mut grid[y0][x0.min(cols)..x1.min(cols)] {
+                *cell = color;
+            }
+        }
+
+        let mut out = String::with_capacity(cols * rows * 20);
+        for row in &grid {
+            out.push_str("  ");
+            for &(r, g, b) in row {
+                use std::fmt::Write;
+                let _ = write!(out, "\x1b[48;2;{};{};{}m ", r, g, b);
+            }
+            out.push_str("\x1b[0m\n");
+        }
+        // Lightbar row
+        out.push_str("        ");
+        for i in 0..(cols - 12) {
+            let x = i as f32 / (cols - 13).max(1) as f32;
+            let (r, g, b) = frame.sample_normalized(x);
+            use std::fmt::Write;
+            let _ = write!(out, "\x1b[38;2;{};{};{}m▄", r, g, b);
+        }
+        out.push_str("\x1b[0m\n");
+        out
     }
 }

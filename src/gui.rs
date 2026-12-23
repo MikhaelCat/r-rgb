@@ -1,8 +1,9 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -11,8 +12,8 @@ use libadwaita::{
     ActionRow, Application, ApplicationWindow, ExpanderRow, HeaderBar, PreferencesGroup, SwitchRow,
 };
 
-use crate::audio::{build_audio_scene, AudioVisualizer};
-use crate::device::MultiDeviceManager;
+use crate::audio::{build_audio_frame, heat_color, AudioVisualizer, NUM_BANDS};
+use crate::backends::{discover_all, BackendManager};
 use crate::effects::{build_scene, Simulator, EFFECTS};
 use crate::layout::{get_keys, HEIGHT, WIDTH};
 use crate::settings::{
@@ -57,6 +58,10 @@ impl Language {
 
 pub struct I18n {
     pub app_title: &'static str,
+    pub devices_group_title: &'static str,
+    pub devices_group_desc: &'static str,
+    pub devices_none: &'static str,
+    pub devices_refresh: &'static str,
     pub lang_group: &'static str,
     pub lang_row_title: &'static str,
     pub lang_row_subtitle: &'static str,
@@ -70,6 +75,7 @@ pub struct I18n {
     pub profile_del: &'static str,
     pub profile_dialog_title: &'static str,
     pub profile_dialog_body: &'static str,
+    pub profile_placeholder: &'static str,
     pub cancel: &'static str,
     pub save: &'static str,
     pub master_group_title: &'static str,
@@ -86,6 +92,7 @@ pub struct I18n {
     pub audio_group_desc: &'static str,
     pub audio_title: &'static str,
     pub audio_subtitle: &'static str,
+    pub audio_missing: &'static str,
     pub zones_group_title: &'static str,
     pub zones_group_desc: &'static str,
     pub zones_switch_title: &'static str,
@@ -108,13 +115,17 @@ pub struct I18n {
     pub fav_title: &'static str,
     pub fav_subtitle: &'static str,
     pub fav_count_fmt: &'static str,
-    pub presets_count_fmt: &'static str,
 }
 
 pub fn get_i18n(lang: Language) -> I18n {
     match lang {
         Language::Ru => I18n {
-            app_title: "rrgb — Управление подсветкой оборудования",
+            app_title: "rrgb — Универсальное управление подсветкой",
+            devices_group_title: "Подключённые устройства",
+            devices_group_desc:
+                "SteelSeries, MSI, Razer, Logitech, Corsair, Wooting, QMK/VIA, OpenRGB и Sysfs LED",
+            devices_none: "Поддерживаемые RGB-клавиатуры не обнаружены (запустите 'rrgb check')",
+            devices_refresh: "Обновить",
             lang_group: "Языковые настройки",
             lang_row_title: "Язык интерфейса",
             lang_row_subtitle: "Выберите язык графического интерфейса",
@@ -128,23 +139,25 @@ pub fn get_i18n(lang: Language) -> I18n {
             profile_del: "Удалить",
             profile_dialog_title: "Сохранить пользовательский профиль",
             profile_dialog_body: "Введите уникальное имя для текущей конфигурации подсветки:",
+            profile_placeholder: "Имя профиля...",
             cancel: "Отмена",
             save: "Сохранить",
             master_group_title: "Главное управление",
             power_title: "Подсветка включена",
             power_subtitle: "Включение и выключение светодиодов клавиатуры и бара",
             bright_title: "Яркость",
-            bright_subtitle: "Общий уровень освещенности оборудования",
+            bright_subtitle: "Общий уровень освещённости оборудования",
             thermal_group_title: "Термо-реактивная синхронизация",
-            thermal_group_desc: "Плавное отображение температуры CPU/GPU цветом в реальном времени",
+            thermal_group_desc: "Плавное отображение температуры CPU цветом в реальном времени",
             thermal_title: "Термо-реактивный режим",
             thermal_polling: "Температура CPU: опрос датчиков...",
             thermal_prefix: "Температура CPU в реальном времени: ",
-            audio_group_title: "Аудио-визуализатор спектра",
+            audio_group_title: "FFT Аудио-визуализатор спектра",
             audio_group_desc:
-                "Синхронизация подсветки с воспроизводимым звуком (PipeWire / PulseAudio)",
+                "16-полосный FFT-эквалайзер (PipeWire / PulseAudio) для всех клавиатур",
             audio_title: "Реакция на звук и музыку",
-            audio_subtitle: "Живой 16-полосный эквалайзер на клавишах и световом баре",
+            audio_subtitle: "Живой спектральный эквалайзер на клавишах и световом баре",
+            audio_missing: "Не найден pw-record или parec (установите pipewire-utils)",
             zones_group_title: "Независимые аппаратные зоны",
             zones_group_desc:
                 "Раздельный контроль клавиатуры и фронтального светового бара / логотипа",
@@ -163,15 +176,19 @@ pub fn get_i18n(lang: Language) -> I18n {
             color_picker_title: "Палитра любого цвета",
             color_picker_subtitle: "Нажмите для выбора любого оттенка из RGB спектра",
             color_dialog_title: "Выбор цвета клавиатуры",
-            presets_group_title: "Аппаратные режимы подсветки (50)",
-            presets_group_desc: "Профили, исполняемые встроенным микроконтроллером клавиатуры",
+            presets_group_title: "Режимы подсветки (50)",
+            presets_group_desc: "Профили для MCU-контроллеров и потоковых бэкендов",
             fav_title: "Избранные эффекты (★)",
-            fav_subtitle: "Быстрый доступ к вашим сохраненным эффектам",
+            fav_subtitle: "Быстрый доступ к вашим сохранённым эффектам",
             fav_count_fmt: "Закреплено избранных пресетов: {}",
-            presets_count_fmt: "{} ({} пресетов)",
         },
         Language::En => I18n {
-            app_title: "rrgb — Hardware Lighting Control",
+            app_title: "rrgb — Universal Hardware Lighting Control",
+            devices_group_title: "Connected Devices",
+            devices_group_desc:
+                "SteelSeries, MSI, Razer, Logitech, Corsair, Wooting, QMK/VIA, OpenRGB & Sysfs LED",
+            devices_none: "No supported RGB keyboards detected (run 'rrgb check')",
+            devices_refresh: "Refresh",
             lang_group: "Language Settings",
             lang_row_title: "Interface Language",
             lang_row_subtitle: "Select preferred GUI display language",
@@ -187,6 +204,7 @@ pub fn get_i18n(lang: Language) -> I18n {
             profile_del: "Delete",
             profile_dialog_title: "Save Custom Profile",
             profile_dialog_body: "Give a unique name for your current lighting configuration:",
+            profile_placeholder: "Profile name...",
             cancel: "Cancel",
             save: "Save",
             master_group_title: "Master Control",
@@ -195,16 +213,16 @@ pub fn get_i18n(lang: Language) -> I18n {
             bright_title: "Brightness",
             bright_subtitle: "Overall illumination level",
             thermal_group_title: "Thermal Reactive Hardware Sync",
-            thermal_group_desc:
-                "Dynamically map hardware CPU/GPU temperatures to live color gradients",
+            thermal_group_desc: "Dynamically map hardware CPU temperature to live color gradients",
             thermal_title: "Thermal Reactive Mode",
             thermal_polling: "CPU Temperature: polling sensors...",
             thermal_prefix: "Live CPU Temperature: ",
-            audio_group_title: "Audio Spectrum Visualizer",
+            audio_group_title: "FFT Audio Spectrum Visualizer",
             audio_group_desc:
-                "Synchronize illumination with live system audio (PipeWire / PulseAudio)",
+                "Real-time 16-band FFT equalizer (PipeWire / PulseAudio) for all keyboards",
             audio_title: "Audio Reactive Mode",
-            audio_subtitle: "Live 16-band equalizer across keys and lightbar",
+            audio_subtitle: "Live spectral equalizer across keys and lightbar",
+            audio_missing: "Neither pw-record nor parec found (install pipewire-utils)",
             zones_group_title: "Independent Hardware Zones",
             zones_group_desc:
                 "Separate control for per-key keyboard and front lightbar / dragon logo",
@@ -224,12 +242,11 @@ pub fn get_i18n(lang: Language) -> I18n {
             color_picker_title: "Custom Color Picker",
             color_picker_subtitle: "Click to pick any hex or RGB hue from the color spectrum",
             color_dialog_title: "Select Custom Color",
-            presets_group_title: "Hardware Animation Profiles (50)",
-            presets_group_desc: "Hardware-offloaded profiles executed directly on the onboard MCU",
+            presets_group_title: "Lighting Profiles (50)",
+            presets_group_desc: "Profiles for both onboard MCU controllers and streaming backends",
             fav_title: "Favorites and Pinned (★)",
             fav_subtitle: "Your favorite quick-access effects",
             fav_count_fmt: "{} pinned favorite preset(s)",
-            presets_count_fmt: "{} ({} presets)",
         },
     }
 }
@@ -258,9 +275,20 @@ fn get_category_translation(
     }
 }
 
+enum WorkerJob {
+    ApplySettings {
+        settings: Settings,
+        save_path: Option<PathBuf>,
+    },
+    AudioFrame {
+        bands: [f32; NUM_BANDS],
+        brightness: f32,
+    },
+}
+
 struct HardwareWorker {
     condvar: Condvar,
-    state: Mutex<Option<Settings>>,
+    job: Mutex<Option<WorkerJob>>,
 }
 
 static HW_WORKER: std::sync::OnceLock<HardwareWorker> = std::sync::OnceLock::new();
@@ -269,42 +297,84 @@ fn get_hw_worker() -> &'static HardwareWorker {
     HW_WORKER.get_or_init(|| {
         let worker = HardwareWorker {
             condvar: Condvar::new(),
-            state: Mutex::new(None),
+            job: Mutex::new(None),
         };
 
         thread::Builder::new()
             .name("rrgb-hw-worker".to_string())
             .spawn(|| {
                 let w = get_hw_worker();
+                // Keep a single persistent BackendManager open across audio frames
+                let mut cached_manager: Option<BackendManager> = None;
+
                 loop {
-                    let mut lock = w.state.lock().unwrap();
+                    let mut lock = w.job.lock().unwrap_or_else(|e| e.into_inner());
                     while lock.is_none() {
-                        lock = w.condvar.wait(lock).unwrap();
+                        lock = w.condvar.wait(lock).unwrap_or_else(|e| e.into_inner());
                     }
+                    let is_settings =
+                        matches!(lock.as_ref(), Some(WorkerJob::ApplySettings { .. }));
                     drop(lock);
 
-                    // Debounce rapid user events (sliders, fast clicking)
-                    thread::sleep(std::time::Duration::from_millis(30));
+                    if is_settings {
+                        // Debounce rapid slider drags / rapid profile clicks
+                        thread::sleep(Duration::from_millis(30));
+                    }
 
-                    let mut lock = w.state.lock().unwrap();
-                    let target = lock.take();
+                    let mut lock = w.job.lock().unwrap_or_else(|e| e.into_inner());
+                    let job = lock.take();
                     drop(lock);
 
-                    if let Some(s) = target {
-                        if let Ok(mut manager) = MultiDeviceManager::load_all() {
-                            if s.independent_zones {
+                    match job {
+                        Some(WorkerJob::ApplySettings {
+                            settings: s,
+                            save_path,
+                        }) => {
+                            if let Some(path) = save_path {
+                                let _ = settings::save(&s, &path);
+                            }
+                            let mgr = match &mut cached_manager {
+                                Some(m) => m,
+                                None => match BackendManager::load_all(&s) {
+                                    Ok(m) => {
+                                        cached_manager = Some(m);
+                                        cached_manager.as_mut().unwrap()
+                                    }
+                                    Err(_) => continue,
+                                },
+                            };
+
+                            let res = if s.independent_zones {
                                 let mut bar_settings = s.clone();
                                 bar_settings.effect = "static".to_string();
                                 bar_settings.color =
                                     s.bar_color.clone().unwrap_or_else(|| s.color.clone());
                                 let kb_scene = build_scene(&s);
                                 let bar_scene = build_scene(&bar_settings);
-                                let _ = manager.apply_scenes_zoned(&kb_scene, &bar_scene);
+                                mgr.apply_scenes_zoned(&kb_scene, &s, &bar_scene, &bar_settings)
                             } else {
                                 let scene = build_scene(&s);
-                                let _ = manager.apply_scene(&scene);
+                                mgr.apply_scene(&scene, &s)
+                            };
+
+                            if res.is_err() {
+                                // Device may have reconnected — drop cached handle for next apply
+                                cached_manager = None;
                             }
                         }
+                        Some(WorkerJob::AudioFrame { bands, brightness }) => {
+                            if cached_manager.is_none() {
+                                let s = Settings::default();
+                                cached_manager = BackendManager::load_all(&s).ok();
+                            }
+                            if let Some(ref mut mgr) = cached_manager {
+                                let frame = build_audio_frame(&bands, brightness);
+                                if mgr.apply_frame(&frame).is_err() {
+                                    cached_manager = None;
+                                }
+                            }
+                        }
+                        None => {}
                     }
                 }
             })
@@ -314,23 +384,37 @@ fn get_hw_worker() -> &'static HardwareWorker {
     })
 }
 
-fn schedule_hardware_apply(settings: &Settings) {
+fn schedule_hardware_apply(settings: &Settings, save_path: Option<&PathBuf>) {
     let worker = get_hw_worker();
-    let mut lock = worker.state.lock().unwrap();
-    *lock = Some(settings.clone());
+    let mut lock = worker.job.lock().unwrap_or_else(|e| e.into_inner());
+    *lock = Some(WorkerJob::ApplySettings {
+        settings: settings.clone(),
+        save_path: save_path.cloned(),
+    });
     worker.condvar.notify_one();
+}
+
+fn schedule_audio_frame(bands: [f32; NUM_BANDS], brightness: f32) {
+    let worker = get_hw_worker();
+    let mut lock = worker.job.lock().unwrap_or_else(|e| e.into_inner());
+    // Never overwrite a pending settings update with a transient audio frame
+    if !matches!(lock.as_ref(), Some(WorkerJob::ApplySettings { .. })) {
+        *lock = Some(WorkerJob::AudioFrame { bands, brightness });
+        worker.condvar.notify_one();
+    }
 }
 
 struct State {
     settings: Settings,
-    config_path: std::path::PathBuf,
-    profiles_path: std::path::PathBuf,
+    config_path: PathBuf,
+    profiles_path: PathBuf,
     app_data: AppData,
     thermal_enabled: bool,
-    current_temp: f32,
+    saved_color_before_thermal: Option<String>,
+    last_thermal_temp: f32,
     audio_enabled: bool,
     audio_vis: Option<AudioVisualizer>,
-    audio_bands: [f32; 16],
+    audio_bands: [f32; NUM_BANDS],
     language: Language,
     simulator: Simulator,
     bar_simulator: Simulator,
@@ -346,27 +430,45 @@ pub fn run_gui() -> glib::ExitCode {
     app.run_with_args(&["rrgb"])
 }
 
+/// Detect CPU temperature sensor by sysfs zone `type` instead of hardcoding a zone index.
 fn read_cpu_temp() -> Option<f32> {
-    if let Ok(data) = std::fs::read_to_string("/sys/class/thermal/thermal_zone7/temp") {
-        if let Ok(milli) = data.trim().parse::<f32>() {
-            return Some(milli / 1000.0);
+    let entries = std::fs::read_dir("/sys/class/thermal").ok()?;
+    let preferred = [
+        "x86_pkg_temp",
+        "k10temp",
+        "zenpower",
+        "coretemp",
+        "tcpu",
+        "acpitz",
+    ];
+
+    let mut best: Option<(usize, f32)> = None;
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let ztype = std::fs::read_to_string(dir.join("type"))
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase();
+        let temp_c = match std::fs::read_to_string(dir.join("temp"))
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+        {
+            Some(milli) => milli / 1000.0,
+            None => continue,
+        };
+        if !(20.0..=110.0).contains(&temp_c) {
+            continue;
+        }
+        let rank = preferred
+            .iter()
+            .position(|&p| ztype.contains(p))
+            .unwrap_or(preferred.len());
+        if best.map(|(br, _)| rank < br).unwrap_or(true) {
+            best = Some((rank, temp_c));
         }
     }
-    // Fallback scan
-    if let Ok(entries) = std::fs::read_dir("/sys/class/thermal") {
-        for entry in entries.flatten() {
-            let path = entry.path().join("temp");
-            if let Ok(data) = std::fs::read_to_string(&path) {
-                if let Ok(milli) = data.trim().parse::<f32>() {
-                    let c = milli / 1000.0;
-                    if (20.0..=110.0).contains(&c) {
-                        return Some(c);
-                    }
-                }
-            }
-        }
-    }
-    None
+
+    best.map(|(_, t)| t)
 }
 
 fn temp_to_color(temp_c: f32) -> String {
@@ -390,9 +492,12 @@ fn build_ui(app: &Application) {
 
     let init_kb_scene = build_scene(&initial_settings);
     let mut init_bar_settings = initial_settings.clone();
-    if initial_settings.independent_zones && initial_settings.bar_color.is_some() {
+    if initial_settings.independent_zones {
         init_bar_settings.effect = "static".to_string();
-        init_bar_settings.color = initial_settings.bar_color.clone().unwrap();
+        init_bar_settings.color = initial_settings
+            .bar_color
+            .clone()
+            .unwrap_or_else(|| initial_settings.color.clone());
     }
     let init_bar_scene = build_scene(&init_bar_settings);
 
@@ -402,24 +507,39 @@ fn build_ui(app: &Application) {
         profiles_path,
         app_data,
         thermal_enabled: false,
-        current_temp: 45.0,
+        saved_color_before_thermal: None,
+        last_thermal_temp: -100.0,
         audio_enabled: false,
         audio_vis: None,
-        audio_bands: [0.0; 16],
+        audio_bands: [0.0; NUM_BANDS],
         language: initial_lang,
         simulator: Simulator::new(init_kb_scene),
         bar_simulator: Simulator::new(init_bar_scene),
         start_time: Instant::now(),
     }));
 
+    let suppress_profile_signal = Rc::new(Cell::new(false));
+    let suppress_apply_signal = Rc::new(Cell::new(false));
+
     let cur_i18n = get_i18n(initial_lang);
 
     let window = ApplicationWindow::builder()
         .application(app)
         .title(cur_i18n.app_title)
-        .default_width(740)
-        .default_height(900)
+        .default_width(760)
+        .default_height(920)
         .build();
+
+    // Stop audio capture cleanly when closing the window
+    let st_close = state.clone();
+    window.connect_close_request(move |_| {
+        let mut st = st_close.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut vis) = st.audio_vis.take() {
+            vis.stop();
+        }
+        st.audio_enabled = false;
+        glib::Propagation::Proceed
+    });
 
     let header = HeaderBar::new();
     let content_box = gtk4::Box::new(gtk4::Orientation::Vertical, 16);
@@ -429,8 +549,8 @@ fn build_ui(app: &Application) {
     content_box.set_margin_end(16);
 
     let clamp = libadwaita::Clamp::builder()
-        .maximum_size(760)
-        .tightening_threshold(560)
+        .maximum_size(780)
+        .tightening_threshold(580)
         .child(&content_box)
         .build();
 
@@ -443,6 +563,65 @@ fn build_ui(app: &Application) {
     let main_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     main_box.append(&header);
     main_box.append(&scroller);
+
+    // ========================================================
+    // Connected Devices Banner
+    // ========================================================
+    let devices_group = PreferencesGroup::builder()
+        .title(cur_i18n.devices_group_title)
+        .description(cur_i18n.devices_group_desc)
+        .build();
+    let refresh_devices_btn = gtk4::Button::with_label(cur_i18n.devices_refresh);
+    refresh_devices_btn.set_valign(gtk4::Align::Center);
+    devices_group.set_header_suffix(Some(&refresh_devices_btn));
+    content_box.append(&devices_group);
+
+    let device_rows: Rc<RefCell<Vec<ActionRow>>> = Rc::new(RefCell::new(Vec::new()));
+    let refresh_devices_view = {
+        let devices_group = devices_group.clone();
+        let device_rows = device_rows.clone();
+        let state = state.clone();
+        Rc::new(move || {
+            for r in device_rows.borrow().iter() {
+                devices_group.remove(r);
+            }
+            device_rows.borrow_mut().clear();
+
+            let (s_copy, lang) = {
+                let st = state.lock().unwrap_or_else(|e| e.into_inner());
+                (st.settings.clone(), st.language)
+            };
+            let i18n = get_i18n(lang);
+            let devs = discover_all(&s_copy);
+
+            if devs.is_empty() {
+                let row = ActionRow::builder().title(i18n.devices_none).build();
+                devices_group.add(&row);
+                device_rows.borrow_mut().push(row);
+            } else {
+                for d in devs {
+                    let perm = if d.writable { "rw" } else { "NO PERM" };
+                    let row = ActionRow::builder()
+                        .title(format!("[{}] {}", d.backend, d.name))
+                        .subtitle(format!(
+                            "{} · {} · {}",
+                            d.capabilities.summary(),
+                            perm,
+                            d.path.display()
+                        ))
+                        .build();
+                    devices_group.add(&row);
+                    device_rows.borrow_mut().push(row);
+                }
+            }
+        })
+    };
+    (refresh_devices_view)();
+
+    let refresh_devices_click = refresh_devices_view.clone();
+    refresh_devices_btn.connect_clicked(move |_| {
+        refresh_devices_click();
+    });
 
     // ========================================================
     // LANGUAGE SWITCHER
@@ -479,16 +658,15 @@ fn build_ui(app: &Application) {
     let state_draw = state.clone();
     let keys = get_keys();
     drawing_area.set_draw_func(move |_area, cr, width, height| {
-        let st = state_draw.lock().unwrap();
+        let st = state_draw.lock().unwrap_or_else(|e| e.into_inner());
         let elapsed = st.start_time.elapsed().as_secs_f32();
         let power_on = st.settings.enabled;
-        let bright = st.settings.brightness.clamp(0.05, 1.0) as f64;
+        let audio_bright = st.settings.brightness.clamp(0.1, 1.0);
 
         // Background chassis
         cr.set_source_rgb(0.08, 0.08, 0.10);
         let _ = cr.paint();
 
-        // Keyboard bounding box
         let pad_x = 18.0;
         let pad_y = 12.0;
         let kb_w = width as f64 - pad_x * 2.0;
@@ -508,42 +686,35 @@ fn build_ui(app: &Application) {
             let kh = (k.h as f64) * scale_y - 2.0;
 
             if power_on {
+                // Note: Simulator::color already applies settings.brightness (avoid double dimming!)
                 let (r, g, b) = if st.audio_enabled {
                     let cx = (k.x + k.w * 0.5) / WIDTH;
                     let cy = (k.y + k.h * 0.5) / HEIGHT;
-                    let band_idx = ((cx * 16.0).floor() as usize).min(15);
+                    let band_idx = ((cx * NUM_BANDS as f32).floor() as usize).min(NUM_BANDS - 1);
                     let level = st.audio_bands[band_idx];
                     let height_threshold = 1.0 - cy;
-                    if level >= height_threshold * 0.85 {
-                        let heat = level.clamp(0.0, 1.0);
-                        let r = ((heat * 255.0) as u8).saturating_add(30);
-                        let g = ((1.0 - heat * 0.6) * 220.0) as u8;
-                        let b = ((1.0 - heat) * 255.0) as u8;
-                        (r, g, b)
+                    if level >= height_threshold * 0.82 && level > 0.03 {
+                        heat_color(level, audio_bright)
                     } else {
                         (0, 8, 20)
                     }
                 } else {
                     st.simulator.color(k.code, elapsed)
                 };
-                let rf = (r as f64 / 255.0) * bright;
-                let gf = (g as f64 / 255.0) * bright;
-                let bf = (b as f64 / 255.0) * bright;
-                cr.set_source_rgb(rf, gf, bf);
+                cr.set_source_rgb(r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0);
             } else {
                 cr.set_source_rgb(0.15, 0.15, 0.17);
             }
             cr.rectangle(kx, ky, kw, kh);
             let _ = cr.fill();
 
-            // Key cap highlight border
             cr.set_source_rgba(1.0, 1.0, 1.0, 0.12);
             cr.set_line_width(0.7);
             cr.rectangle(kx, ky, kw, kh);
             let _ = cr.stroke();
         }
 
-        // Front Lightbar Zone (Multi-segment gradient / dynamic wave representation)
+        // Front Lightbar Zone (24-segment gradient / mirrored equalizer)
         let bar_y = pad_y + kb_h + 10.0;
         let bar_w = kb_w * 0.70;
         let bar_x = pad_x + (kb_w - bar_w) / 2.0;
@@ -552,7 +723,6 @@ fn build_ui(app: &Application) {
         let num_bar_segments = 24;
         let seg_w = bar_w / (num_bar_segments as f64);
 
-        // Reference key scancodes mapping horizontally across keyboard width for mirrored waves
         let horiz_keys: &[u8] = &[
             0x29, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46,
             0x47, 0x48, 0x49, 0x4A, 0x4B, 0x53, 0x54, 0x55, 0x56, 0x57,
@@ -562,29 +732,21 @@ fn build_ui(app: &Application) {
             let sx = bar_x + (i as f64) * seg_w;
             if power_on {
                 let (br, bg, bb) = if st.audio_enabled {
-                    // Mirrored stereo equalizer bounce from center to edges
                     let norm_pos = if i < 12 {
                         (11 - i) as f32 / 11.0
                     } else {
                         (i - 12) as f32 / 11.0
                     };
-                    let band_idx = ((norm_pos * 15.0).round() as usize).min(15);
-                    let level = st.audio_bands[band_idx];
-                    let heat = level.clamp(0.0, 1.0);
-                    let r = ((heat * 255.0) as u8).saturating_add(40);
-                    let g = ((1.0 - heat * 0.5) * 200.0) as u8;
-                    let b = ((1.0 - heat) * 255.0) as u8;
-                    (r, g, b)
+                    let band_idx =
+                        ((norm_pos * (NUM_BANDS - 1) as f32).round() as usize).min(NUM_BANDS - 1);
+                    heat_color(st.audio_bands[band_idx], audio_bright)
                 } else if st.settings.independent_zones {
                     st.bar_simulator.color(0x04, elapsed)
                 } else {
                     let sample_key = horiz_keys[i % horiz_keys.len()];
                     st.simulator.color(sample_key, elapsed)
                 };
-                let brf = (br as f64 / 255.0) * bright;
-                let bgf = (bg as f64 / 255.0) * bright;
-                let bbf = (bb as f64 / 255.0) * bright;
-                cr.set_source_rgb(brf, bgf, bbf);
+                cr.set_source_rgb(br as f64 / 255.0, bg as f64 / 255.0, bb as f64 / 255.0);
             } else {
                 cr.set_source_rgb(0.18, 0.18, 0.20);
             }
@@ -592,7 +754,6 @@ fn build_ui(app: &Application) {
             let _ = cr.fill();
         }
 
-        // Lightbar glow border
         cr.set_source_rgba(1.0, 1.0, 1.0, 0.25);
         cr.set_line_width(0.8);
         cr.rectangle(bar_x, bar_y, bar_w, bar_h);
@@ -602,18 +763,16 @@ fn build_ui(app: &Application) {
     preview_group.add(&drawing_area);
     content_box.append(&preview_group);
 
-    // Continuous 30fps animation ticker for the canvas preview
     let draw_ticker = drawing_area.clone();
-    glib::timeout_add_local(std::time::Duration::from_millis(33), move || {
+    glib::timeout_add_local(Duration::from_millis(33), move || {
         draw_ticker.queue_draw();
         glib::ControlFlow::Continue
     });
 
-    // Helper to refresh simulators
     let update_simulators = {
         let state = state.clone();
         Rc::new(move || {
-            let mut st = state.lock().unwrap();
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
             let kb_scene = build_scene(&st.settings);
             let mut bar_settings = st.settings.clone();
             if st.settings.independent_zones {
@@ -655,22 +814,34 @@ fn build_ui(app: &Application) {
     profile_group.add(&profile_row);
     content_box.append(&profile_group);
 
-    // Populate profile dropdown list
+    // Refresh dropdown WITHOUT firing selection signal (fixes bug wiping settings on Save!)
     let refresh_profile_dropdown = {
         let profile_dropdown = profile_dropdown.clone();
         let state = state.clone();
-        Rc::new(move || {
-            let st = state.lock().unwrap();
+        let suppress = suppress_profile_signal.clone();
+        Rc::new(move |select_name: Option<&str>| {
+            let st = state.lock().unwrap_or_else(|e| e.into_inner());
             let mut names = vec!["Default".to_string()];
             let mut keys: Vec<String> = st.app_data.profiles.keys().cloned().collect();
             keys.sort();
             names.extend(keys);
+            drop(st);
+
+            let prev_idx = profile_dropdown.selected() as usize;
+            let target_idx = match select_name {
+                Some(n) => names.iter().position(|x| x == n).unwrap_or(0),
+                None => prev_idx.min(names.len().saturating_sub(1)),
+            };
+
+            suppress.set(true);
             let refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
             let model = gtk4::StringList::new(&refs);
             profile_dropdown.set_model(Some(&model));
+            profile_dropdown.set_selected(target_idx as u32);
+            suppress.set(false);
         })
     };
-    (refresh_profile_dropdown)();
+    (refresh_profile_dropdown)(Some("Default"));
 
     // ========================================================
     // 1. Master Toggle & Brightness
@@ -717,7 +888,7 @@ fn build_ui(app: &Application) {
     content_box.append(&thermal_group);
 
     // ========================================================
-    // Audio Reactive Visualizer (PipeWire / PulseAudio)
+    // Audio Reactive Visualizer (PipeWire / PulseAudio FFT)
     // ========================================================
     let audio_group = PreferencesGroup::builder()
         .title(cur_i18n.audio_group_title)
@@ -851,7 +1022,6 @@ fn build_ui(app: &Application) {
         .activatable_widget(&color_btn)
         .build();
     picker_row.add_suffix(&color_btn);
-
     color_group.add(&picker_row);
 
     let flow = gtk4::FlowBox::builder()
@@ -872,14 +1042,14 @@ fn build_ui(app: &Application) {
         let color_btn_ref = color_btn.clone();
         let hex_owned = hex.to_string();
         let update_sim = update_sim_color.clone();
+        let suppress = suppress_apply_signal.clone();
         btn.connect_clicked(move |_| {
-            let s_copy = {
-                let mut st = st_clone.lock().unwrap();
+            let (s_copy, cfg) = {
+                let mut st = st_clone.lock().unwrap_or_else(|e| e.into_inner());
                 st.settings.color = hex_owned.clone();
-                let _ = settings::save(&st.settings, &st.config_path);
-                st.settings.clone()
+                (st.settings.clone(), st.config_path.clone())
             };
-            schedule_hardware_apply(&s_copy);
+            schedule_hardware_apply(&s_copy, Some(&cfg));
             update_sim();
 
             if let Ok(rgb) = settings::parse_color(&hex_owned) {
@@ -889,7 +1059,9 @@ fn build_ui(app: &Application) {
                     rgb.2 as f32 / 255.0,
                     1.0,
                 );
+                suppress.set(true);
                 color_btn_ref.set_rgba(&rgba);
+                suppress.set(false);
             }
         });
         flow.append(&btn);
@@ -898,7 +1070,7 @@ fn build_ui(app: &Application) {
     content_box.append(&color_group);
 
     // ========================================================
-    // Hardware Animation Presets & Favorites
+    // Lighting Presets & Favorites
     // ========================================================
     let presets_group = PreferencesGroup::builder()
         .title(cur_i18n.presets_group_title)
@@ -912,10 +1084,10 @@ fn build_ui(app: &Application) {
         .build();
     presets_group.add(&fav_expander);
 
-    // Radio button group coordinator
     let first_check: Rc<RefCell<Option<gtk4::CheckButton>>> = Rc::new(RefCell::new(None));
+    let effect_checks: Rc<RefCell<Vec<(String, gtk4::CheckButton)>>> =
+        Rc::new(RefCell::new(Vec::new()));
 
-    // Refresh Favorites List in fav_expander
     let fav_rows: Rc<RefCell<Vec<ActionRow>>> = Rc::new(RefCell::new(Vec::new()));
     let update_sim_fav = update_simulators.clone();
     let refresh_favorites_view = {
@@ -924,18 +1096,21 @@ fn build_ui(app: &Application) {
         let first_check = first_check.clone();
         let fav_rows = fav_rows.clone();
         let update_sim = update_sim_fav.clone();
+        let suppress = suppress_apply_signal.clone();
         Rc::new(move || {
-            // Remove existing rows
             for r in fav_rows.borrow().iter() {
                 fav_expander.remove(r);
             }
             fav_rows.borrow_mut().clear();
 
-            let st = state.lock().unwrap();
-            let favs = st.app_data.favorites.clone();
-            let active_eff = st.settings.effect.clone();
-            let lang = st.language;
-            drop(st);
+            let (favs, active_eff, lang) = {
+                let st = state.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    st.app_data.favorites.clone(),
+                    st.settings.effect.clone(),
+                    st.language,
+                )
+            };
 
             let i18n = get_i18n(lang);
             fav_expander.set_subtitle(&i18n.fav_count_fmt.replace("{}", &favs.len().to_string()));
@@ -969,15 +1144,15 @@ fn build_ui(app: &Application) {
                     let eff_id = eff.id.to_string();
                     let st_clone = state.clone();
                     let update_sim_inner = update_sim.clone();
+                    let sup = suppress.clone();
                     check.connect_toggled(move |btn| {
-                        if btn.is_active() {
-                            let s_copy = {
-                                let mut st = st_clone.lock().unwrap();
+                        if btn.is_active() && !sup.get() {
+                            let (s_copy, cfg) = {
+                                let mut st = st_clone.lock().unwrap_or_else(|e| e.into_inner());
                                 st.settings.effect = eff_id.clone();
-                                let _ = settings::save(&st.settings, &st.config_path);
-                                st.settings.clone()
+                                (st.settings.clone(), st.config_path.clone())
                             };
-                            schedule_hardware_apply(&s_copy);
+                            schedule_hardware_apply(&s_copy, Some(&cfg));
                             update_sim_inner();
                         }
                     });
@@ -1010,7 +1185,6 @@ fn build_ui(app: &Application) {
     for cat_name in categories {
         let cat_effects: Vec<&crate::effects::EffectInfo> =
             EFFECTS.iter().filter(|e| e.category == cat_name).collect();
-
         if cat_effects.is_empty() {
             continue;
         }
@@ -1050,10 +1224,13 @@ fn build_ui(app: &Application) {
             if eff.id == initial_settings.effect {
                 check.set_active(true);
             }
+            effect_checks
+                .borrow_mut()
+                .push((eff.id.to_string(), check.clone()));
 
             let is_fav = state
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .app_data
                 .favorites
                 .contains(&eff.id.to_string());
@@ -1074,26 +1251,25 @@ fn build_ui(app: &Application) {
             let eff_id = eff.id.to_string();
             let st_clone = state.clone();
             let update_sim_inner = update_sim_cat.clone();
+            let sup = suppress_apply_signal.clone();
             check.connect_toggled(move |btn| {
-                if btn.is_active() {
-                    let s_copy = {
-                        let mut st = st_clone.lock().unwrap();
+                if btn.is_active() && !sup.get() {
+                    let (s_copy, cfg) = {
+                        let mut st = st_clone.lock().unwrap_or_else(|e| e.into_inner());
                         st.settings.effect = eff_id.clone();
-                        let _ = settings::save(&st.settings, &st.config_path);
-                        st.settings.clone()
+                        (st.settings.clone(), st.config_path.clone())
                     };
-                    schedule_hardware_apply(&s_copy);
+                    schedule_hardware_apply(&s_copy, Some(&cfg));
                     update_sim_inner();
                 }
             });
 
-            // Star / Pin Toggle Logic
             let st_fav = state.clone();
             let eff_id_fav = eff.id.to_string();
             let fav_btn_clone = fav_btn.clone();
             let refresh_favs_action = refresh_favorites_view.clone();
             fav_btn.connect_clicked(move |_| {
-                let mut st = st_fav.lock().unwrap();
+                let mut st = st_fav.lock().unwrap_or_else(|e| e.into_inner());
                 let favs = &mut st.app_data.favorites;
                 if let Some(pos) = favs.iter().position(|x| x == &eff_id_fav) {
                     favs.remove(pos);
@@ -1122,269 +1298,332 @@ fn build_ui(app: &Application) {
     // ========================================================
     // Connect Language Switcher Change
     // ========================================================
-    let st_lang = state.clone();
-    let window_lang = window.clone();
-    let lang_group_ref = lang_group.clone();
-    let lang_row_ref = lang_row.clone();
-    let preview_group_ref = preview_group.clone();
-    let profile_group_ref = profile_group.clone();
-    let profile_row_ref = profile_row.clone();
-    let save_btn_ref = save_profile_btn.clone();
-    let del_btn_ref = delete_profile_btn.clone();
-    let general_group_ref = general_group.clone();
-    let power_row_ref = power_row.clone();
-    let bright_row_ref = brightness_row.clone();
-    let thermal_group_ref = thermal_group.clone();
-    let thermal_switch_ref = thermal_switch.clone();
-    let audio_group_ref = audio_group.clone();
-    let audio_switch_ref = audio_switch.clone();
-    let zones_group_ref = zones_group.clone();
-    let zones_switch_ref = zones_switch.clone();
-    let bar_row_ref = bar_row.clone();
-    let motion_group_ref = motion_group.clone();
-    let speed_row_ref = speed_row.clone();
-    let dir_row_ref = dir_row.clone();
-    let color_group_ref = color_group.clone();
-    let picker_row_ref = picker_row.clone();
-    let presets_group_ref = presets_group.clone();
-    let fav_expander_ref = fav_expander.clone();
-    let refresh_favs_lang = refresh_favorites_view.clone();
-    let category_widgets_ref = category_widgets.clone();
+    {
+        let st_lang = state.clone();
+        let window_lang = window.clone();
+        let devices_group_ref = devices_group.clone();
+        let refresh_dev_btn_ref = refresh_devices_btn.clone();
+        let refresh_dev_cb = refresh_devices_view.clone();
+        let lang_group_ref = lang_group.clone();
+        let lang_row_ref = lang_row.clone();
+        let preview_group_ref = preview_group.clone();
+        let profile_group_ref = profile_group.clone();
+        let profile_row_ref = profile_row.clone();
+        let save_btn_ref = save_profile_btn.clone();
+        let del_btn_ref = delete_profile_btn.clone();
+        let general_group_ref = general_group.clone();
+        let power_row_ref = power_row.clone();
+        let bright_row_ref = brightness_row.clone();
+        let thermal_group_ref = thermal_group.clone();
+        let thermal_switch_ref = thermal_switch.clone();
+        let audio_group_ref = audio_group.clone();
+        let audio_switch_ref = audio_switch.clone();
+        let zones_group_ref = zones_group.clone();
+        let zones_switch_ref = zones_switch.clone();
+        let bar_row_ref = bar_row.clone();
+        let motion_group_ref = motion_group.clone();
+        let speed_row_ref = speed_row.clone();
+        let dir_row_ref = dir_row.clone();
+        let color_group_ref = color_group.clone();
+        let picker_row_ref = picker_row.clone();
+        let presets_group_ref = presets_group.clone();
+        let fav_expander_ref = fav_expander.clone();
+        let refresh_favs_lang = refresh_favorites_view.clone();
+        let category_widgets_ref = category_widgets.clone();
 
-    lang_dropdown.connect_selected_notify(move |dd| {
-        let new_lang = if dd.selected() == 0 {
-            Language::Ru
-        } else {
-            Language::En
-        };
-
-        {
-            let mut st = st_lang.lock().unwrap();
-            st.language = new_lang;
-            st.app_data.language = new_lang.code().to_string();
-            let _ = save_app_data(&st.app_data, &st.profiles_path);
-        }
-
-        let i18n = get_i18n(new_lang);
-        window_lang.set_title(Some(i18n.app_title));
-        lang_group_ref.set_title(i18n.lang_group);
-        lang_row_ref.set_title(i18n.lang_row_title);
-        lang_row_ref.set_subtitle(i18n.lang_row_subtitle);
-
-        preview_group_ref.set_title(i18n.preview_group_title);
-        preview_group_ref.set_description(Some(i18n.preview_group_desc));
-
-        profile_group_ref.set_title(i18n.profile_group_title);
-        profile_group_ref.set_description(Some(i18n.profile_group_desc));
-        profile_row_ref.set_title(i18n.profile_row_title);
-        profile_row_ref.set_subtitle(i18n.profile_row_subtitle);
-        save_btn_ref.set_label(i18n.profile_save);
-        del_btn_ref.set_label(i18n.profile_del);
-
-        general_group_ref.set_title(i18n.master_group_title);
-        power_row_ref.set_title(i18n.power_title);
-        power_row_ref.set_subtitle(i18n.power_subtitle);
-        bright_row_ref.set_title(i18n.bright_title);
-        bright_row_ref.set_subtitle(i18n.bright_subtitle);
-
-        thermal_group_ref.set_title(i18n.thermal_group_title);
-        thermal_group_ref.set_description(Some(i18n.thermal_group_desc));
-        thermal_switch_ref.set_title(i18n.thermal_title);
-
-        audio_group_ref.set_title(i18n.audio_group_title);
-        audio_group_ref.set_description(Some(i18n.audio_group_desc));
-        audio_switch_ref.set_title(i18n.audio_title);
-        audio_switch_ref.set_subtitle(i18n.audio_subtitle);
-
-        zones_group_ref.set_title(i18n.zones_group_title);
-        zones_group_ref.set_description(Some(i18n.zones_group_desc));
-        zones_switch_ref.set_title(i18n.zones_switch_title);
-        zones_switch_ref.set_subtitle(i18n.zones_switch_subtitle);
-        bar_row_ref.set_title(i18n.zones_bar_title);
-        bar_row_ref.set_subtitle(i18n.zones_bar_subtitle);
-
-        motion_group_ref.set_title(i18n.motion_group_title);
-        speed_row_ref.set_title(i18n.speed_title);
-        speed_row_ref.set_subtitle(i18n.speed_subtitle);
-        dir_row_ref.set_title(i18n.dir_title);
-        dir_row_ref.set_subtitle(i18n.dir_subtitle);
-
-        color_group_ref.set_title(i18n.color_group_title);
-        color_group_ref.set_description(Some(i18n.color_group_desc));
-        picker_row_ref.set_title(i18n.color_picker_title);
-        picker_row_ref.set_subtitle(i18n.color_picker_subtitle);
-
-        presets_group_ref.set_title(i18n.presets_group_title);
-        presets_group_ref.set_description(Some(i18n.presets_group_desc));
-        fav_expander_ref.set_title(i18n.fav_title);
-
-        for cw in category_widgets_ref.borrow().iter() {
-            let cat_effects_count = EFFECTS.iter().filter(|e| e.category == cw.raw_name).count();
-            let (loc_name, loc_desc) = get_category_translation(cw.raw_name, new_lang);
-            let title_str = format!(
-                "{} ({} {})",
-                loc_name,
-                cat_effects_count,
-                if new_lang == Language::Ru {
-                    "пресетов"
-                } else {
-                    "presets"
-                }
-            );
-            cw.expander.set_title(&title_str);
-            cw.expander.set_subtitle(loc_desc);
-        }
-
-        refresh_favs_lang();
-    });
-
-    // ========================================================
-    // Connect remaining Event Handlers with Debounced Apply
-    // ========================================================
-    let st_picker = state.clone();
-    let update_sim_picker = update_simulators.clone();
-    color_btn.connect_notify_local(Some("rgba"), move |btn, _| {
-        let rgba = btn.rgba();
-        let r = (rgba.red() * 255.0).round().clamp(0.0, 255.0) as u8;
-        let g = (rgba.green() * 255.0).round().clamp(0.0, 255.0) as u8;
-        let b = (rgba.blue() * 255.0).round().clamp(0.0, 255.0) as u8;
-        let hex = format!("#{:02x}{:02x}{:02x}", r, g, b);
-
-        let s_copy = {
-            let mut st = st_picker.lock().unwrap();
-            st.settings.color = hex;
-            let _ = settings::save(&st.settings, &st.config_path);
-            st.settings.clone()
-        };
-        schedule_hardware_apply(&s_copy);
-        update_sim_picker();
-    });
-
-    let st_bar_color = state.clone();
-    let update_sim_bar = update_simulators.clone();
-    bar_color_btn.connect_notify_local(Some("rgba"), move |btn, _| {
-        let rgba = btn.rgba();
-        let r = (rgba.red() * 255.0).round().clamp(0.0, 255.0) as u8;
-        let g = (rgba.green() * 255.0).round().clamp(0.0, 255.0) as u8;
-        let b = (rgba.blue() * 255.0).round().clamp(0.0, 255.0) as u8;
-        let hex = format!("#{:02x}{:02x}{:02x}", r, g, b);
-
-        let s_copy = {
-            let mut st = st_bar_color.lock().unwrap();
-            st.settings.bar_color = Some(hex);
-            let _ = settings::save(&st.settings, &st.config_path);
-            st.settings.clone()
-        };
-        schedule_hardware_apply(&s_copy);
-        update_sim_bar();
-    });
-
-    let st_zones = state.clone();
-    let bar_color_btn_ref = bar_color_btn.clone();
-    let update_sim_zones = update_simulators.clone();
-    zones_switch.connect_notify_local(Some("active"), move |row, _| {
-        let active = row.is_active();
-        bar_color_btn_ref.set_sensitive(active);
-        let s_copy = {
-            let mut st = st_zones.lock().unwrap();
-            st.settings.independent_zones = active;
-            let _ = settings::save(&st.settings, &st.config_path);
-            st.settings.clone()
-        };
-        schedule_hardware_apply(&s_copy);
-        update_sim_zones();
-    });
-
-    let st_power = state.clone();
-    power_row.connect_notify_local(Some("active"), move |row, _| {
-        let s_copy = {
-            let mut st = st_power.lock().unwrap();
-            st.settings.enabled = row.is_active();
-            let _ = settings::save(&st.settings, &st.config_path);
-            st.settings.clone()
-        };
-        schedule_hardware_apply(&s_copy);
-    });
-
-    let st_bright = state.clone();
-    let update_sim_bright = update_simulators.clone();
-    brightness_scale.connect_value_changed(move |sc| {
-        let s_copy = {
-            let mut st = st_bright.lock().unwrap();
-            st.settings.brightness = (sc.value() / 100.0) as f32;
-            let _ = settings::save(&st.settings, &st.config_path);
-            st.settings.clone()
-        };
-        schedule_hardware_apply(&s_copy);
-        update_sim_bright();
-    });
-
-    let st_speed = state.clone();
-    let update_sim_speed = update_simulators.clone();
-    speed_scale.connect_value_changed(move |sc| {
-        let s_copy = {
-            let mut st = st_speed.lock().unwrap();
-            st.settings.speed = (sc.value() / 100.0) as f32;
-            let _ = settings::save(&st.settings, &st.config_path);
-            st.settings.clone()
-        };
-        schedule_hardware_apply(&s_copy);
-        update_sim_speed();
-    });
-
-    let st_dir = state.clone();
-    let update_sim_dir = update_simulators.clone();
-    dir_dropdown.connect_selected_notify(move |dd| {
-        let idx = dd.selected() as usize;
-        if let Some(&dir) = DIRECTIONS.get(idx) {
-            let s_copy = {
-                let mut st = st_dir.lock().unwrap();
-                st.settings.direction = dir.to_string();
-                let _ = settings::save(&st.settings, &st.config_path);
-                st.settings.clone()
-            };
-            schedule_hardware_apply(&s_copy);
-            update_sim_dir();
-        }
-    });
-
-    // Profile Dropdown Selection
-    let st_prof_sel = state.clone();
-    let color_btn_prof = color_btn.clone();
-    let bright_prof = brightness_scale.clone();
-    let speed_prof = speed_scale.clone();
-    let power_prof = power_row.clone();
-    let update_sim_prof = update_simulators.clone();
-    profile_dropdown.connect_selected_notify(move |dd| {
-        let idx = dd.selected() as usize;
-        let st = st_prof_sel.lock().unwrap();
-        let mut names = vec!["Default".to_string()];
-        let mut keys: Vec<String> = st.app_data.profiles.keys().cloned().collect();
-        keys.sort();
-        names.extend(keys);
-        if let Some(name) = names.get(idx) {
-            let target_settings = if name == "Default" {
-                Settings::default()
-            } else if let Some(saved) = st.app_data.profiles.get(name) {
-                saved.clone()
+        lang_dropdown.connect_selected_notify(move |dd| {
+            let new_lang = if dd.selected() == 0 {
+                Language::Ru
             } else {
+                Language::En
+            };
+
+            {
+                let mut st = st_lang.lock().unwrap_or_else(|e| e.into_inner());
+                st.language = new_lang;
+                st.app_data.language = new_lang.code().to_string();
+                let _ = save_app_data(&st.app_data, &st.profiles_path);
+            }
+
+            let i18n = get_i18n(new_lang);
+            window_lang.set_title(Some(i18n.app_title));
+            devices_group_ref.set_title(i18n.devices_group_title);
+            devices_group_ref.set_description(Some(i18n.devices_group_desc));
+            refresh_dev_btn_ref.set_label(i18n.devices_refresh);
+            refresh_dev_cb();
+
+            lang_group_ref.set_title(i18n.lang_group);
+            lang_row_ref.set_title(i18n.lang_row_title);
+            lang_row_ref.set_subtitle(i18n.lang_row_subtitle);
+
+            preview_group_ref.set_title(i18n.preview_group_title);
+            preview_group_ref.set_description(Some(i18n.preview_group_desc));
+
+            profile_group_ref.set_title(i18n.profile_group_title);
+            profile_group_ref.set_description(Some(i18n.profile_group_desc));
+            profile_row_ref.set_title(i18n.profile_row_title);
+            profile_row_ref.set_subtitle(i18n.profile_row_subtitle);
+            save_btn_ref.set_label(i18n.profile_save);
+            del_btn_ref.set_label(i18n.profile_del);
+
+            general_group_ref.set_title(i18n.master_group_title);
+            power_row_ref.set_title(i18n.power_title);
+            power_row_ref.set_subtitle(i18n.power_subtitle);
+            bright_row_ref.set_title(i18n.bright_title);
+            bright_row_ref.set_subtitle(i18n.bright_subtitle);
+
+            thermal_group_ref.set_title(i18n.thermal_group_title);
+            thermal_group_ref.set_description(Some(i18n.thermal_group_desc));
+            thermal_switch_ref.set_title(i18n.thermal_title);
+
+            audio_group_ref.set_title(i18n.audio_group_title);
+            audio_group_ref.set_description(Some(i18n.audio_group_desc));
+            audio_switch_ref.set_title(i18n.audio_title);
+            audio_switch_ref.set_subtitle(i18n.audio_subtitle);
+
+            zones_group_ref.set_title(i18n.zones_group_title);
+            zones_group_ref.set_description(Some(i18n.zones_group_desc));
+            zones_switch_ref.set_title(i18n.zones_switch_title);
+            zones_switch_ref.set_subtitle(i18n.zones_switch_subtitle);
+            bar_row_ref.set_title(i18n.zones_bar_title);
+            bar_row_ref.set_subtitle(i18n.zones_bar_subtitle);
+
+            motion_group_ref.set_title(i18n.motion_group_title);
+            speed_row_ref.set_title(i18n.speed_title);
+            speed_row_ref.set_subtitle(i18n.speed_subtitle);
+            dir_row_ref.set_title(i18n.dir_title);
+            dir_row_ref.set_subtitle(i18n.dir_subtitle);
+
+            color_group_ref.set_title(i18n.color_group_title);
+            color_group_ref.set_description(Some(i18n.color_group_desc));
+            picker_row_ref.set_title(i18n.color_picker_title);
+            picker_row_ref.set_subtitle(i18n.color_picker_subtitle);
+
+            presets_group_ref.set_title(i18n.presets_group_title);
+            presets_group_ref.set_description(Some(i18n.presets_group_desc));
+            fav_expander_ref.set_title(i18n.fav_title);
+
+            for cw in category_widgets_ref.borrow().iter() {
+                let cat_effects_count =
+                    EFFECTS.iter().filter(|e| e.category == cw.raw_name).count();
+                let (loc_name, loc_desc) = get_category_translation(cw.raw_name, new_lang);
+                let title_str = format!(
+                    "{} ({} {})",
+                    loc_name,
+                    cat_effects_count,
+                    if new_lang == Language::Ru {
+                        "пресетов"
+                    } else {
+                        "presets"
+                    }
+                );
+                cw.expander.set_title(&title_str);
+                cw.expander.set_subtitle(loc_desc);
+            }
+
+            refresh_favs_lang();
+        });
+    }
+
+    // ========================================================
+    // Connect Control Event Handlers (debounced HW + atomic disk save)
+    // ========================================================
+    {
+        let st_picker = state.clone();
+        let update_sim_picker = update_simulators.clone();
+        let sup = suppress_apply_signal.clone();
+        color_btn.connect_notify_local(Some("rgba"), move |btn, _| {
+            if sup.get() {
                 return;
-            };
-            drop(st);
+            }
+            let rgba = btn.rgba();
+            let r = (rgba.red() * 255.0).round().clamp(0.0, 255.0) as u8;
+            let g = (rgba.green() * 255.0).round().clamp(0.0, 255.0) as u8;
+            let b = (rgba.blue() * 255.0).round().clamp(0.0, 255.0) as u8;
+            let hex = format!("#{:02x}{:02x}{:02x}", r, g, b);
 
-            let s_copy = {
-                let mut st_mut = st_prof_sel.lock().unwrap();
+            let (s_copy, cfg) = {
+                let mut st = st_picker.lock().unwrap_or_else(|e| e.into_inner());
+                st.settings.color = hex;
+                (st.settings.clone(), st.config_path.clone())
+            };
+            schedule_hardware_apply(&s_copy, Some(&cfg));
+            update_sim_picker();
+        });
+    }
+
+    {
+        let st_bar_color = state.clone();
+        let update_sim_bar = update_simulators.clone();
+        let sup = suppress_apply_signal.clone();
+        bar_color_btn.connect_notify_local(Some("rgba"), move |btn, _| {
+            if sup.get() {
+                return;
+            }
+            let rgba = btn.rgba();
+            let r = (rgba.red() * 255.0).round().clamp(0.0, 255.0) as u8;
+            let g = (rgba.green() * 255.0).round().clamp(0.0, 255.0) as u8;
+            let b = (rgba.blue() * 255.0).round().clamp(0.0, 255.0) as u8;
+            let hex = format!("#{:02x}{:02x}{:02x}", r, g, b);
+
+            let (s_copy, cfg) = {
+                let mut st = st_bar_color.lock().unwrap_or_else(|e| e.into_inner());
+                st.settings.bar_color = Some(hex);
+                (st.settings.clone(), st.config_path.clone())
+            };
+            schedule_hardware_apply(&s_copy, Some(&cfg));
+            update_sim_bar();
+        });
+    }
+
+    {
+        let st_zones = state.clone();
+        let bar_color_btn_ref = bar_color_btn.clone();
+        let update_sim_zones = update_simulators.clone();
+        let sup = suppress_apply_signal.clone();
+        zones_switch.connect_notify_local(Some("active"), move |row, _| {
+            let active = row.is_active();
+            bar_color_btn_ref.set_sensitive(active);
+            if sup.get() {
+                return;
+            }
+            let (s_copy, cfg) = {
+                let mut st = st_zones.lock().unwrap_or_else(|e| e.into_inner());
+                st.settings.independent_zones = active;
+                (st.settings.clone(), st.config_path.clone())
+            };
+            schedule_hardware_apply(&s_copy, Some(&cfg));
+            update_sim_zones();
+        });
+    }
+
+    {
+        let st_power = state.clone();
+        let sup = suppress_apply_signal.clone();
+        power_row.connect_notify_local(Some("active"), move |row, _| {
+            if sup.get() {
+                return;
+            }
+            let (s_copy, cfg) = {
+                let mut st = st_power.lock().unwrap_or_else(|e| e.into_inner());
+                st.settings.enabled = row.is_active();
+                (st.settings.clone(), st.config_path.clone())
+            };
+            schedule_hardware_apply(&s_copy, Some(&cfg));
+        });
+    }
+
+    {
+        let st_bright = state.clone();
+        let update_sim_bright = update_simulators.clone();
+        let sup = suppress_apply_signal.clone();
+        brightness_scale.connect_value_changed(move |sc| {
+            if sup.get() {
+                return;
+            }
+            let (s_copy, cfg) = {
+                let mut st = st_bright.lock().unwrap_or_else(|e| e.into_inner());
+                st.settings.brightness = (sc.value() / 100.0) as f32;
+                (st.settings.clone(), st.config_path.clone())
+            };
+            schedule_hardware_apply(&s_copy, Some(&cfg));
+            update_sim_bright();
+        });
+    }
+
+    {
+        let st_speed = state.clone();
+        let update_sim_speed = update_simulators.clone();
+        let sup = suppress_apply_signal.clone();
+        speed_scale.connect_value_changed(move |sc| {
+            if sup.get() {
+                return;
+            }
+            let (s_copy, cfg) = {
+                let mut st = st_speed.lock().unwrap_or_else(|e| e.into_inner());
+                st.settings.speed = (sc.value() / 100.0) as f32;
+                (st.settings.clone(), st.config_path.clone())
+            };
+            schedule_hardware_apply(&s_copy, Some(&cfg));
+            update_sim_speed();
+        });
+    }
+
+    {
+        let st_dir = state.clone();
+        let update_sim_dir = update_simulators.clone();
+        let sup = suppress_apply_signal.clone();
+        dir_dropdown.connect_selected_notify(move |dd| {
+            if sup.get() {
+                return;
+            }
+            let idx = dd.selected() as usize;
+            if let Some(&dir) = DIRECTIONS.get(idx) {
+                let (s_copy, cfg) = {
+                    let mut st = st_dir.lock().unwrap_or_else(|e| e.into_inner());
+                    st.settings.direction = dir.to_string();
+                    (st.settings.clone(), st.config_path.clone())
+                };
+                schedule_hardware_apply(&s_copy, Some(&cfg));
+                update_sim_dir();
+            }
+        });
+    }
+
+    // Profile Dropdown Selection (syncs ALL controls cleanly!)
+    {
+        let st_prof_sel = state.clone();
+        let color_btn_prof = color_btn.clone();
+        let bar_btn_prof = bar_color_btn.clone();
+        let zones_prof = zones_switch.clone();
+        let dir_prof = dir_dropdown.clone();
+        let bright_prof = brightness_scale.clone();
+        let speed_prof = speed_scale.clone();
+        let power_prof = power_row.clone();
+        let checks_prof = effect_checks.clone();
+        let update_sim_prof = update_simulators.clone();
+        let sup_prof = suppress_profile_signal.clone();
+        let sup_apply = suppress_apply_signal.clone();
+
+        profile_dropdown.connect_selected_notify(move |dd| {
+            if sup_prof.get() {
+                return;
+            }
+            let idx = dd.selected() as usize;
+            let target_settings = {
+                let st = st_prof_sel.lock().unwrap_or_else(|e| e.into_inner());
+                let mut names = vec!["Default".to_string()];
+                let mut keys: Vec<String> = st.app_data.profiles.keys().cloned().collect();
+                keys.sort();
+                names.extend(keys);
+                match names.get(idx) {
+                    Some(name) if name == "Default" => Settings::default(),
+                    Some(name) => match st.app_data.profiles.get(name) {
+                        Some(saved) => saved.clone(),
+                        None => return,
+                    },
+                    None => return,
+                }
+            };
+
+            let (s_copy, cfg) = {
+                let mut st_mut = st_prof_sel.lock().unwrap_or_else(|e| e.into_inner());
                 st_mut.settings = target_settings.clone();
-                let _ = settings::save(&st_mut.settings, &st_mut.config_path);
-                st_mut.settings.clone()
+                (st_mut.settings.clone(), st_mut.config_path.clone())
             };
-            schedule_hardware_apply(&s_copy);
-            update_sim_prof();
 
-            // Sync controls
+            sup_apply.set(true);
             power_prof.set_active(target_settings.enabled);
             bright_prof.set_value(target_settings.brightness as f64 * 100.0);
             speed_prof.set_value(target_settings.speed as f64 * 100.0);
+            zones_prof.set_active(target_settings.independent_zones);
+            bar_btn_prof.set_sensitive(target_settings.independent_zones);
+            if let Some(pos) = DIRECTIONS
+                .iter()
+                .position(|&d| d == target_settings.direction)
+            {
+                dir_prof.set_selected(pos as u32);
+            }
             if let Ok(rgb) = settings::parse_color(&target_settings.color) {
                 let rgba = gtk4::gdk::RGBA::new(
                     rgb.0 as f32 / 255.0,
@@ -1394,152 +1633,237 @@ fn build_ui(app: &Application) {
                 );
                 color_btn_prof.set_rgba(&rgba);
             }
-        }
-    });
-
-    // Save Profile Dialog
-    let window_ref = window.clone();
-    let st_save_prof = state.clone();
-    let refresh_dropdown_save = refresh_profile_dropdown.clone();
-    save_profile_btn.connect_clicked(move |_| {
-        let st_now = st_save_prof.lock().unwrap();
-        let i18n = get_i18n(st_now.language);
-        drop(st_now);
-
-        let entry = gtk4::Entry::builder()
-            .placeholder_text("Profile name...")
-            .margin_top(8)
-            .margin_bottom(8)
-            .build();
-
-        let dialog = libadwaita::MessageDialog::builder()
-            .transient_for(&window_ref)
-            .heading(i18n.profile_dialog_title)
-            .body(i18n.profile_dialog_body)
-            .build();
-        dialog.set_extra_child(Some(&entry));
-        dialog.add_response("cancel", i18n.cancel);
-        dialog.add_response("save", i18n.save);
-        dialog.set_response_appearance("save", libadwaita::ResponseAppearance::Suggested);
-
-        let st_dialog = st_save_prof.clone();
-        let refresh_cb = refresh_dropdown_save.clone();
-        dialog.connect_response(None, move |d, resp| {
-            if resp == "save" {
-                let text = entry.text().trim().to_string();
-                if !text.is_empty() {
-                    let mut st = st_dialog.lock().unwrap();
-                    let current = st.settings.clone();
-                    st.app_data.profiles.insert(text, current);
-                    let _ = save_app_data(&st.app_data, &st.profiles_path);
-                    drop(st);
-                    refresh_cb();
+            if let Ok(brgb) = settings::parse_color(
+                target_settings
+                    .bar_color
+                    .as_deref()
+                    .unwrap_or(&target_settings.color),
+            ) {
+                let brgba = gtk4::gdk::RGBA::new(
+                    brgb.0 as f32 / 255.0,
+                    brgb.1 as f32 / 255.0,
+                    brgb.2 as f32 / 255.0,
+                    1.0,
+                );
+                bar_btn_prof.set_rgba(&brgba);
+            }
+            for (id, chk) in checks_prof.borrow().iter() {
+                if id == &target_settings.effect {
+                    chk.set_active(true);
+                    break;
                 }
             }
-            d.close();
+            sup_apply.set(false);
+
+            schedule_hardware_apply(&s_copy, Some(&cfg));
+            update_sim_prof();
         });
-        dialog.present();
-    });
+    }
+
+    // Save Profile Dialog (preserves active profile & current settings!)
+    {
+        let window_ref = window.clone();
+        let st_save_prof = state.clone();
+        let refresh_dropdown_save = refresh_profile_dropdown.clone();
+        save_profile_btn.connect_clicked(move |_| {
+            let i18n = {
+                let st_now = st_save_prof.lock().unwrap_or_else(|e| e.into_inner());
+                get_i18n(st_now.language)
+            };
+
+            let entry = gtk4::Entry::builder()
+                .placeholder_text(i18n.profile_placeholder)
+                .margin_top(8)
+                .margin_bottom(8)
+                .build();
+
+            let dialog = libadwaita::MessageDialog::builder()
+                .transient_for(&window_ref)
+                .heading(i18n.profile_dialog_title)
+                .body(i18n.profile_dialog_body)
+                .build();
+            dialog.set_extra_child(Some(&entry));
+            dialog.add_response("cancel", i18n.cancel);
+            dialog.add_response("save", i18n.save);
+            dialog.set_response_appearance("save", libadwaita::ResponseAppearance::Suggested);
+
+            let st_dialog = st_save_prof.clone();
+            let refresh_cb = refresh_dropdown_save.clone();
+            dialog.connect_response(None, move |d, resp| {
+                if resp == "save" {
+                    let text = entry.text().trim().to_string();
+                    if !text.is_empty() && text != "Default" {
+                        {
+                            let mut st = st_dialog.lock().unwrap_or_else(|e| e.into_inner());
+                            let current = st.settings.clone();
+                            st.app_data.profiles.insert(text.clone(), current);
+                            let _ = save_app_data(&st.app_data, &st.profiles_path);
+                        }
+                        refresh_cb(Some(&text));
+                    }
+                }
+                d.close();
+            });
+            dialog.present();
+        });
+    }
 
     // Delete Profile Button
-    let st_del_prof = state.clone();
-    let dropdown_del = profile_dropdown.clone();
-    let refresh_dropdown_del = refresh_profile_dropdown.clone();
-    delete_profile_btn.connect_clicked(move |_| {
-        let idx = dropdown_del.selected() as usize;
-        let mut st = st_del_prof.lock().unwrap();
-        let mut names = vec!["Default".to_string()];
-        let mut keys: Vec<String> = st.app_data.profiles.keys().cloned().collect();
-        keys.sort();
-        names.extend(keys);
-        if let Some(name) = names.get(idx) {
-            if name != "Default" {
-                st.app_data.profiles.remove(name);
-                let _ = save_app_data(&st.app_data, &st.profiles_path);
-                drop(st);
-                refresh_dropdown_del();
+    {
+        let st_del_prof = state.clone();
+        let dropdown_del = profile_dropdown.clone();
+        let refresh_dropdown_del = refresh_profile_dropdown.clone();
+        delete_profile_btn.connect_clicked(move |_| {
+            let idx = dropdown_del.selected() as usize;
+            let deleted = {
+                let mut st = st_del_prof.lock().unwrap_or_else(|e| e.into_inner());
+                let mut names = vec!["Default".to_string()];
+                let mut keys: Vec<String> = st.app_data.profiles.keys().cloned().collect();
+                keys.sort();
+                names.extend(keys);
+                if let Some(name) = names.get(idx) {
+                    if name != "Default" {
+                        st.app_data.profiles.remove(name);
+                        let _ = save_app_data(&st.app_data, &st.profiles_path);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if deleted {
+                refresh_dropdown_del(None);
             }
-        }
-    });
+        });
+    }
 
-    // Thermal Reactive Loop
-    let st_thermal = state.clone();
-    thermal_switch.connect_notify_local(Some("active"), move |row, _| {
-        let active = row.is_active();
-        let mut st = st_thermal.lock().unwrap();
-        st.thermal_enabled = active;
-    });
-
-    let st_timer = state.clone();
-    let thermal_label_row = thermal_switch.clone();
-    let update_sim_thermal = update_simulators.clone();
-    glib::timeout_add_local(std::time::Duration::from_millis(1500), move || {
-        if let Some(temp) = read_cpu_temp() {
-            let mut st = st_timer.lock().unwrap();
-            st.current_temp = temp;
-            let i18n = get_i18n(st.language);
-            thermal_label_row.set_subtitle(&format!("{}{:.1}°C", i18n.thermal_prefix, temp));
-            if st.thermal_enabled {
-                let heat_color = temp_to_color(temp);
-                st.settings.color = heat_color;
-                let s_copy = st.settings.clone();
-                drop(st);
-                schedule_hardware_apply(&s_copy);
-                update_sim_thermal();
+    // Thermal Reactive Toggle & Loop (restores color when turned off, skips tiny deltas!)
+    {
+        let st_thermal = state.clone();
+        let update_sim_th = update_simulators.clone();
+        thermal_switch.connect_notify_local(Some("active"), move |row, _| {
+            let active = row.is_active();
+            let restore = {
+                let mut st = st_thermal.lock().unwrap_or_else(|e| e.into_inner());
+                st.thermal_enabled = active;
+                if active {
+                    st.saved_color_before_thermal = Some(st.settings.color.clone());
+                    st.last_thermal_temp = -100.0;
+                    None
+                } else if let Some(orig) = st.saved_color_before_thermal.take() {
+                    st.settings.color = orig;
+                    Some((st.settings.clone(), st.config_path.clone()))
+                } else {
+                    None
+                }
+            };
+            if let Some((s, cfg)) = restore {
+                schedule_hardware_apply(&s, Some(&cfg));
+                update_sim_th();
             }
-        }
-        glib::ControlFlow::Continue
-    });
+        });
+    }
 
-    // Audio Reactive Toggle & Loop
-    let st_audio = state.clone();
-    audio_switch.connect_notify_local(Some("active"), move |row, _| {
-        let active = row.is_active();
-        let mut st = st_audio.lock().unwrap();
-        st.audio_enabled = active;
-        if active {
-            if st.audio_vis.is_none() {
-                let mut vis = AudioVisualizer::new();
-                vis.start();
-                st.audio_vis = Some(vis);
-            }
-        } else {
-            if let Some(mut vis) = st.audio_vis.take() {
-                vis.stop();
-            }
-            st.audio_bands = [0.0; 16];
-            // Restore static/effect profile to hardware
-            let s_copy = st.settings.clone();
-            drop(st);
-            schedule_hardware_apply(&s_copy);
-        }
-    });
-
-    // Audio animation ticker (30fps) for sampling spectrum and applying to hardware
-    let st_audio_ticker = state.clone();
-    let mut audio_hw_counter = 0u8;
-    glib::timeout_add_local(std::time::Duration::from_millis(33), move || {
-        let mut st = st_audio_ticker.lock().unwrap();
-        if st.audio_enabled {
-            if let Some(ref vis) = st.audio_vis {
-                let bands = vis.bands();
-                st.audio_bands = bands;
-                audio_hw_counter = (audio_hw_counter + 1) % 2; // ~15 FPS hardware update rate
-                if audio_hw_counter == 0 {
-                    let bright = st.settings.brightness;
-                    drop(st);
-                    // Update physical device directly without blocking GUI
-                    thread::spawn(move || {
-                        if let Ok(mut manager) = MultiDeviceManager::load_all() {
-                            let scene = build_audio_scene(&bands, bright);
-                            let _ = manager.apply_scene(&scene);
-                        }
-                    });
+    {
+        let st_timer = state.clone();
+        let thermal_label_row = thermal_switch.clone();
+        let update_sim_thermal = update_simulators.clone();
+        glib::timeout_add_local(Duration::from_millis(1500), move || {
+            if let Some(temp) = read_cpu_temp() {
+                let apply = {
+                    let mut st = st_timer.lock().unwrap_or_else(|e| e.into_inner());
+                    let i18n = get_i18n(st.language);
+                    thermal_label_row
+                        .set_subtitle(&format!("{}{:.1}°C", i18n.thermal_prefix, temp));
+                    if st.thermal_enabled && (temp - st.last_thermal_temp).abs() >= 1.0 {
+                        st.last_thermal_temp = temp;
+                        st.settings.color = temp_to_color(temp);
+                        Some(st.settings.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(s_copy) = apply {
+                    // Do not overwrite user's saved color on disk during transient thermal mode
+                    schedule_hardware_apply(&s_copy, None);
+                    update_sim_thermal();
                 }
             }
-        }
-        glib::ControlFlow::Continue
-    });
+            glib::ControlFlow::Continue
+        });
+    }
+
+    // Audio Reactive Toggle & Loop (single persistent worker thread — ZERO thread explosion!)
+    {
+        let st_audio = state.clone();
+        let audio_row_ref = audio_switch.clone();
+        audio_switch.connect_notify_local(Some("active"), move |row, _| {
+            let active = row.is_active();
+            let restore = {
+                let mut st = st_audio.lock().unwrap_or_else(|e| e.into_inner());
+                st.audio_enabled = active;
+                if active {
+                    if st.audio_vis.is_none() {
+                        let mut vis = AudioVisualizer::new();
+                        vis.start();
+                        st.audio_vis = Some(vis);
+                    }
+                    None
+                } else {
+                    if let Some(mut vis) = st.audio_vis.take() {
+                        vis.stop();
+                    }
+                    st.audio_bands = [0.0; NUM_BANDS];
+                    Some(st.settings.clone())
+                }
+            };
+            if let Some(s_copy) = restore {
+                schedule_hardware_apply(&s_copy, None);
+                audio_row_ref.set_subtitle(
+                    get_i18n(st_audio.lock().unwrap_or_else(|e| e.into_inner()).language)
+                        .audio_subtitle,
+                );
+            }
+        });
+    }
+
+    {
+        let st_audio_ticker = state.clone();
+        let audio_row_warn = audio_switch.clone();
+        let mut audio_hw_counter = 0u8;
+        glib::timeout_add_local(Duration::from_millis(33), move || {
+            let dispatch = {
+                let mut st = st_audio_ticker.lock().unwrap_or_else(|e| e.into_inner());
+                if st.audio_enabled {
+                    let (bands, available) = match &st.audio_vis {
+                        Some(vis) => (vis.bands(), vis.is_available()),
+                        None => ([0.0; NUM_BANDS], false),
+                    };
+                    if !available {
+                        let i18n = get_i18n(st.language);
+                        audio_row_warn.set_subtitle(i18n.audio_missing);
+                        None
+                    } else {
+                        st.audio_bands = bands;
+                        audio_hw_counter = (audio_hw_counter + 1) % 2; // ~15 FPS HW updates
+                        if audio_hw_counter == 0 {
+                            Some((bands, st.settings.brightness))
+                        } else {
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((bands, bright)) = dispatch {
+                schedule_audio_frame(bands, bright);
+            }
+            glib::ControlFlow::Continue
+        });
+    }
 
     window.set_content(Some(&main_box));
     window.present();

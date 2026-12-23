@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod backends;
 pub mod device;
 pub mod effects;
 pub mod gui;
@@ -6,5 +7,6 @@ pub mod layout;
 pub mod protocol;
 pub mod settings;
 
-pub use effects::{build_scene, EffectInfo, EFFECTS};
+pub use backends::{BackendKind, BackendManager, Capabilities, DiscoveredDevice, RgbBackend};
+pub use effects::{build_scene, EffectInfo, RgbFrame, Simulator, EFFECTS};
 pub use settings::Settings;
