@@ -1,8 +1,8 @@
 # Maintainer: MikhaelCat <mikhaelcat@users.noreply.github.com>
 pkgname=rrgb
-pkgver=2.0.0
+pkgver=2.1.0
 pkgrel=1
-pkgdesc="Universal high-performance Rust RGB keyboard controller for Linux (SteelSeries, MSI, Razer, Logitech, Corsair, Wooting, QMK/VIA, OpenRGB, Sysfs)"
+pkgdesc="Universal low-overhead Rust RGB lighting controller for all Linux keyboards"
 arch=('x86_64' 'aarch64')
 url="https://github.com/MikhaelCat/r-rgb"
 license=('MIT' 'Apache-2.0')

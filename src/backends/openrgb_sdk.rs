@@ -187,7 +187,7 @@ fn read_packet(stream: &mut TcpStream) -> io::Result<(u32, u32, Vec<u8>)> {
     let dev_idx = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
     let pkt_id = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
     let size = u32::from_le_bytes([header[12], header[13], header[14], header[15]]) as usize;
-    if size > 16 * 1024 * 1024 {
+    if size > 2 * 1024 * 1024 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "OpenRGB packet exceeds safety limit",
@@ -244,7 +244,7 @@ pub fn discover(host: &str, include_all: bool) -> Vec<DiscoveredDevice> {
     }
     let count = match read_packet(&mut stream) {
         Ok((_, PKT_REQUEST_CONTROLLER_COUNT, p)) if p.len() >= 4 => {
-            u32::from_le_bytes([p[0], p[1], p[2], p[3]])
+            u32::from_le_bytes([p[0], p[1], p[2], p[3]]).min(256)
         }
         _ => return Vec::new(),
     };

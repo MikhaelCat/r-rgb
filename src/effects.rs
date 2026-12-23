@@ -553,8 +553,8 @@ pub struct RgbFrame {
 impl RgbFrame {
     /// Solid single-color frame across all zones and keys.
     pub fn solid(color: (u8, u8, u8)) -> Self {
-        let mut keys = HashMap::new();
-        for k in layout::get_keys() {
+        let mut keys = HashMap::with_capacity(layout::keys().len());
+        for k in layout::keys() {
             keys.insert(k.code, color);
         }
         Self {
@@ -674,8 +674,8 @@ fn all_keys_matching<F>(f: F) -> HashMap<u8, Key>
 where
     F: Fn() -> Key,
 {
-    let mut map = HashMap::new();
-    for k in layout::get_keys() {
+    let mut map = HashMap::with_capacity(layout::keys().len() + 6);
+    for k in layout::keys() {
         map.insert(k.code, f());
     }
     for zid in 0..6u8 {
@@ -2356,11 +2356,11 @@ impl Simulator {
         let mut total_sum = (0u64, 0u64, 0u64);
         let mut total_count = 0u64;
 
-        for k in layout::get_keys() {
+        for k in layout::keys() {
             let (r, g, b) = self.color(k.code, seconds);
             keys_rgb.insert(k.code, (r, g, b));
 
-            let (cx, _) = layout::normalized_center(&k);
+            let (cx, _) = layout::normalized_center(k);
             let zone_idx = if cx < 1.0 / 3.0 {
                 0
             } else if cx < 2.0 / 3.0 {
@@ -2426,7 +2426,7 @@ impl Simulator {
         let rows: usize = 6;
         let mut grid = vec![vec![(24u8, 24u8, 28u8); cols]; rows];
 
-        for k in layout::get_keys() {
+        for k in layout::keys() {
             let color = frame.keys.get(&k.code).copied().unwrap_or(BLACK);
             let x0 = ((k.x / layout::WIDTH) * cols as f32).floor() as usize;
             let x1 = (((k.x + k.w) / layout::WIDTH) * cols as f32)

@@ -1,7 +1,7 @@
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::{generate, Shell};
 use std::fs;
-use std::process::{self, Command};
+use std::process;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -21,11 +21,9 @@ extern "C" fn handle_signal(_sig: libc::c_int) {
 
 #[derive(Parser, Debug)]
 #[command(name = "rrgb", author = "MikhaelCat", version)]
-#[command(
-    about = "Universal high-performance Rust RGB keyboard controller (SteelSeries, MSI, Razer, Logitech, Corsair, Wooting, QMK/VIA, OpenRGB, Sysfs)"
-)]
+#[command(about = "Universal, low-overhead Rust RGB lighting controller for all Linux keyboards")]
 struct Cli {
-    /// Filter to a specific backend (auto, steelseries, msi-3zone, razer, logitech, corsair, wooting, qmk-via, openrgb, sysfs)
+    /// Target a specific driver backend ID if needed
     #[arg(long, global = true)]
     backend: Option<String>,
 
@@ -236,6 +234,24 @@ fn apply_settings(
     }
 }
 
+fn has_executable(name: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            if let Ok(c_path) = std::ffi::CString::new(candidate.to_string_lossy().as_bytes()) {
+                // SAFETY: `c_path` is a valid NUL-terminated C string living for this call.
+                if unsafe { libc::access(c_path.as_ptr(), libc::X_OK) } == 0 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn run_check(settings: &Settings) {
     println!(
         "=== rrgb v{} Hardware Diagnostics ===",
@@ -321,18 +337,14 @@ fn run_check(settings: &Settings) {
         );
     } else {
         println!(
-            "  [-] Not running at {} (optional: start OpenRGB SDK server for 1,000+ keyboards)",
+            "  [-] Not running at {} (optional bridge for additional RGB devices)",
             settings.openrgb_host
         );
     }
 
     println!("\n=== Audio Visualizer Dependencies ===");
     for tool in ["pw-record", "parec", "pactl"] {
-        let ok = Command::new("which")
-            .arg(tool)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
+        let ok = has_executable(tool);
         println!("  [{}] {}", if ok { "+" } else { "-" }, tool);
     }
 
@@ -371,6 +383,7 @@ fn run_preview(
     }
 
     DAEMON_RUNNING.store(true, Ordering::SeqCst);
+    // SAFETY: `handle_signal` is async-signal-safe (only stores to an AtomicBool).
     unsafe {
         libc::signal(libc::SIGINT, handle_signal as *const () as usize);
         libc::signal(libc::SIGTERM, handle_signal as *const () as usize);
@@ -411,6 +424,7 @@ fn run_daemon(fps: u32, backend_filter: Option<String>) -> Result<(), Box<dyn st
     let frame_dt = Duration::from_millis((1000 / fps.clamp(1, 60)) as u64);
 
     DAEMON_RUNNING.store(true, Ordering::SeqCst);
+    // SAFETY: `handle_signal` is async-signal-safe (only stores to an AtomicBool).
     unsafe {
         libc::signal(libc::SIGINT, handle_signal as *const () as usize);
         libc::signal(libc::SIGTERM, handle_signal as *const () as usize);

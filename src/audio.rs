@@ -210,11 +210,18 @@ impl AudioVisualizer {
     fn get_monitor_source() -> Option<String> {
         let output = Command::new("pactl")
             .arg("get-default-sink")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
             .output()
             .ok()?;
         if output.status.success() {
             let sink = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !sink.is_empty() {
+            let valid = !sink.is_empty()
+                && sink.len() <= 256
+                && sink
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':'));
+            if valid {
                 return Some(format!("{}.monitor", sink));
             }
         }
@@ -227,6 +234,7 @@ impl AudioVisualizer {
             cmd.args(["--target", src]);
         }
         cmd.args(["--rate", "22050", "--channels", "1", "--format", "s16", "-"]);
+        cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::null());
 
@@ -241,6 +249,7 @@ impl AudioVisualizer {
             cmd.args(["-d", "@DEFAULT_MONITOR@"]);
         }
         cmd.args(["--rate=22050", "--channels=1", "--format=s16le"]);
+        cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::null());
 
@@ -339,8 +348,8 @@ pub fn build_audio_frame(bands: &[f32; NUM_BANDS], brightness: f32) -> RgbFrame 
         (18.0 * brightness.clamp(0.0, 1.0)) as u8,
     );
 
-    for k in layout::get_keys() {
-        let (cx, cy) = layout::normalized_center(&k);
+    for k in layout::keys() {
+        let (cx, cy) = layout::normalized_center(k);
         let band_idx = ((cx * NUM_BANDS as f32).floor() as usize).min(NUM_BANDS - 1);
         let level = bands[band_idx];
         let height_threshold = 1.0 - cy;
@@ -448,6 +457,7 @@ pub fn run_visualizer_cli() -> Result<(), Box<dyn std::error::Error>> {
     let brightness = current.brightness.clamp(0.05, 1.0);
 
     CLI_RUNNING.store(true, Ordering::SeqCst);
+    // SAFETY: `handle_sigint` is async-signal-safe (only stores to an AtomicBool).
     unsafe {
         libc::signal(libc::SIGINT, handle_sigint as *const () as usize);
         libc::signal(libc::SIGTERM, handle_sigint as *const () as usize);

@@ -266,6 +266,7 @@ pub fn is_path_writable(path: &Path) -> bool {
         Ok(c) => c,
         Err(_) => return false,
     };
+    // SAFETY: `c_path` is a valid NUL-terminated C string living for the duration of the call.
     unsafe { libc::access(c_path.as_ptr(), libc::R_OK | libc::W_OK) == 0 }
 }
 
@@ -429,12 +430,14 @@ pub fn open_device(dev: DiscoveredDevice, settings: &Settings) -> io::Result<Box
 }
 
 fn acquire_device_lock() -> Option<File> {
-    let candidates: [Option<PathBuf>; 3] = [
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // Prefer private per-user runtime dir; avoid symlink races with O_NOFOLLOW + O_CLOEXEC.
+    let candidates: [Option<PathBuf>; 2] = [
         std::env::var("XDG_RUNTIME_DIR")
             .ok()
             .filter(|d| !d.is_empty())
             .map(|dir| PathBuf::from(dir).join("rrgb.lock")),
-        Some(PathBuf::from("/tmp/rrgb.lock")),
         Some(PathBuf::from("/run/lock/rrgb.lock")),
     ];
 
@@ -444,8 +447,11 @@ fn acquire_device_lock() -> Option<File> {
             .write(true)
             .create(true)
             .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&path)
         {
+            // SAFETY: `file` owns a valid open descriptor for the duration of the flock call.
             if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
                 return Some(file);
             }

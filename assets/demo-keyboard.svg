@@ -1,8 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 310" width="880" height="310">
   <defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0b0e14"/><stop offset="100%" stop-color="#111827"/></linearGradient></defs>
   <rect width="880" height="310" rx="16" fill="url(#bg)" stroke="#1f2937" stroke-width="1.5"/>
-  <text x="36" y="34" fill="#f8fafc" font-family="ui-sans-serif,system-ui,sans-serif" font-size="18" font-weight="700">rrgb v2.0</text>
-  <text x="132" y="34" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="13">Universal Rust RGB Keyboard Controller · 10 Backends · 50 Presets · FFT Audio</text>
+  <text x="36" y="34" fill="#f8fafc" font-family="ui-sans-serif,system-ui,sans-serif" font-size="18" font-weight="700">rrgb v2.1</text>
+  <text x="132" y="34" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="13">Universal Rust RGB Controller for All Linux Keyboards · 50 Presets · FFT Audio</text>
   <text x="38.0" y="64.0" fill="#e2e8f0" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="13" font-weight="600">$ rrgb set rainbow -s 65 -d right   # Live render from rrgb Simulator</text>
   <rect x="30.0" y="70.0" width="820.0" height="228.0" rx="10" fill="#13161d" stroke="#2a3140" stroke-width="1.2"/>
   <rect x="39.0" y="75.0" width="34.3" height="24.4" rx="3.2" fill="#ff0049" stroke="rgba(255,255,255,0.09)" stroke-width="0.6"><animate attributeName="fill" values="#ff0049;#ff1800;#ff7900;#ffdb00;#bffd00;#5efd00;#01fd04;#01fd66;#01fdc7;#01d1fd;#0170fd;#010efd;#5400fd;#b500fd;#ff00e5;#ff0083;#ff0022;#ff3f00;#ff0049" dur="3.60s" repeatCount="indefinite"/></rect>

@@ -132,11 +132,11 @@ fn main() -> std::io::Result<()> {
     );
     let _ = writeln!(
         hero,
-        r##"  <text x="36" y="34" fill="#f8fafc" font-family="ui-sans-serif,system-ui,sans-serif" font-size="18" font-weight="700">rrgb v2.0</text>"##
+        r##"  <text x="36" y="34" fill="#f8fafc" font-family="ui-sans-serif,system-ui,sans-serif" font-size="18" font-weight="700">rrgb v2.1</text>"##
     );
     let _ = writeln!(
         hero,
-        r##"  <text x="132" y="34" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="13">Universal Rust RGB Keyboard Controller · 10 Backends · 50 Presets · FFT Audio</text>"##
+        r##"  <text x="132" y="34" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="13">Universal Rust RGB Controller for All Linux Keyboards · 50 Presets · FFT Audio</text>"##
     );
     render_keyboard_svg(
         &mut hero,

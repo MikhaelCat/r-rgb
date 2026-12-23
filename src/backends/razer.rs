@@ -193,6 +193,7 @@ impl RazerBackend {
     fn send(&mut self, report: [u8; RAZER_REPORT_LEN]) -> io::Result<()> {
         let mut buf = [0u8; RAZER_BUF_LEN];
         buf[1..].copy_from_slice(&report);
+        // SAFETY: `self.file` holds a valid hidraw fd and `buf` matches HIDIOCSFEATURE_91 length.
         let res = unsafe { hidiocsfeature_91(self.file.as_raw_fd(), &mut buf) };
         if res.is_err() {
             return Err(io::Error::last_os_error());

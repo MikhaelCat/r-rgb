@@ -1,9 +1,9 @@
 [package]
 name = "r-rgb"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 authors = ["MikhaelCat"]
-description = "Universal high-performance Rust RGB keyboard controller and Adwaita GUI for Linux (SteelSeries, MSI, Razer, Logitech, Corsair, Wooting, QMK/VIA, OpenRGB, Sysfs)"
+description = "Universal low-overhead Rust RGB lighting controller and native Adwaita GUI for all Linux keyboards"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/MikhaelCat/r-rgb.git"
 keywords = ["rgb", "keyboard", "linux", "hid", "openrgb"]

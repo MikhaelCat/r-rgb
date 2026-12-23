@@ -28,7 +28,20 @@ pub const NUMPAD_X: f32 = 15.5;
 pub const WIDTH: f32 = 19.5;
 pub const HEIGHT: f32 = FN_ROW_HEIGHT + 5.0;
 
+use std::sync::OnceLock;
+
+static CACHED_KEYS: OnceLock<Vec<KeySpec>> = OnceLock::new();
+
+/// Borrow the static cached keyboard layout (zero heap allocation after first call).
+pub fn keys() -> &'static [KeySpec] {
+    CACHED_KEYS.get_or_init(build_keys)
+}
+
 pub fn get_keys() -> Vec<KeySpec> {
+    keys().to_vec()
+}
+
+fn build_keys() -> Vec<KeySpec> {
     let mut keys = Vec::with_capacity(115);
 
     let top: &[(u8, &'static str)] = &[

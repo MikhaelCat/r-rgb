@@ -34,7 +34,9 @@ jobs:
           cp target/release/rrgb staging/rrgb-$VERSION/
           cp packaging/50-rrgb.rules staging/rrgb-$VERSION/
           cp packaging/rrgb.service staging/rrgb-$VERSION/
+          cp packaging/rrgb-restore.service staging/rrgb-$VERSION/
           cp README.md staging/rrgb-$VERSION/
+          cp CHANGELOG.md staging/rrgb-$VERSION/
           cp LICENSE-MIT staging/rrgb-$VERSION/
           cp install.sh staging/rrgb-$VERSION/
           chmod +x staging/rrgb-$VERSION/install.sh
@@ -42,9 +44,23 @@ jobs:
           tar -czvf ../rrgb-x86_64-linux-$VERSION.tar.gz rrgb-$VERSION
           cd ..
 
+      - name: Extract release notes from CHANGELOG.md
+        run: |
+          VER=${GITHUB_REF#refs/tags/v}
+          awk -v v="$VER" '
+            $0 ~ "^## \\[" v "\\]" { flag=1; next }
+            /^## \[/ { if (flag) exit }
+            flag { print }
+          ' CHANGELOG.md > release_notes.md
+          if [ ! -s release_notes.md ]; then
+            echo "Release ${GITHUB_REF#refs/tags/} of rrgb — universal Linux keyboard lighting controller." > release_notes.md
+          fi
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: rrgb-x86_64-linux-*.tar.gz
+          body_path: release_notes.md
+          generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

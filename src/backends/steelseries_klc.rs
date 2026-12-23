@@ -158,6 +158,7 @@ impl SteelSeriesBackend {
 
     pub fn send_feature(&mut self, mut packet: [u8; protocol::FEATURE_SIZE]) -> io::Result<()> {
         let fd = self.file.as_raw_fd();
+        // SAFETY: `fd` is a valid open hidraw descriptor and `packet` is a properly sized mutable buffer.
         let res = unsafe { hidiocsfeature_524(fd, &mut packet) };
         if res.is_err() {
             return Err(io::Error::last_os_error());

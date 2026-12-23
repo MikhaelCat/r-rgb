@@ -1,7 +1,25 @@
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::io::Write;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024; // 1 MiB safety limit
+
+fn read_bounded_string(path: &Path) -> Option<String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_CONFIG_BYTES {
+        return None;
+    }
+    let mut buf = String::new();
+    file.take(MAX_CONFIG_BYTES).read_to_string(&mut buf).ok()?;
+    Some(buf)
+}
 
 pub const DIRECTIONS: &[&str] = &["right", "left", "down", "up", "out", "in"];
 
@@ -248,7 +266,7 @@ fn default_language() -> String {
 
 pub fn load_app_data<P: AsRef<Path>>(path: P) -> AppData {
     let p = path.as_ref();
-    if let Ok(data) = fs::read_to_string(p) {
+    if let Some(data) = read_bounded_string(p) {
         if let Ok(mut app_data) = serde_json::from_str::<AppData>(&data) {
             for s in app_data.profiles.values_mut() {
                 s.sanitize();
@@ -263,18 +281,43 @@ fn atomic_write(path: &Path, content: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp_name = format!(
-        ".{}.tmp.{}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("rrgb"),
-        std::process::id()
-    );
-    let tmp_path = path.with_file_name(tmp_name);
-    {
-        let mut file = fs::File::create(&tmp_path)?;
-        file.write_all(content)?;
-        file.sync_all()?;
+    let base_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("rrgb");
+    let pid = std::process::id();
+
+    let mut chosen = None;
+    for attempt in 0..16u32 {
+        let tmp_name = format!(".{}.tmp.{}.{}", base_name, pid, attempt);
+        let tmp_path = path.with_file_name(tmp_name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&tmp_path)
+        {
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(content).and_then(|()| file.sync_all()) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(e);
+                }
+                chosen = Some(tmp_path);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
     }
-    fs::rename(&tmp_path, path)?;
+
+    let tmp_path = chosen.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "Unable to allocate temporary config file",
+        )
+    })?;
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -296,7 +339,7 @@ pub fn legacy_config_path() -> PathBuf {
 
 pub fn load<P: AsRef<Path>>(path: P) -> Settings {
     let p = path.as_ref();
-    if let Ok(data) = fs::read_to_string(p) {
+    if let Some(data) = read_bounded_string(p) {
         if let Ok(mut settings) = serde_json::from_str::<Settings>(&data) {
             settings.sanitize();
             return settings;
@@ -305,7 +348,7 @@ pub fn load<P: AsRef<Path>>(path: P) -> Settings {
     // Fallback to legacy keyglow settings if rrgb settings don't exist yet
     let leg = legacy_config_path();
     if p != leg {
-        if let Ok(data) = fs::read_to_string(&leg) {
+        if let Some(data) = read_bounded_string(&leg) {
             if let Ok(mut settings) = serde_json::from_str::<Settings>(&data) {
                 settings.sanitize();
                 return settings;
@@ -330,7 +373,7 @@ pub fn latest_user_settings() -> Option<Settings> {
             if let Ok(meta) = fs::metadata(&conf) {
                 if let Ok(mtime) = meta.modified() {
                     if mtime >= newest_time {
-                        if let Ok(data) = fs::read_to_string(&conf) {
+                        if let Some(data) = read_bounded_string(&conf) {
                             if let Ok(mut s) = serde_json::from_str::<Settings>(&data) {
                                 s.sanitize();
                                 newest_time = mtime;

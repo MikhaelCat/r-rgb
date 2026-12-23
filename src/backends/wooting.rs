@@ -127,6 +127,7 @@ impl WootingBackend {
     }
 
     fn send(&mut self, mut report: [u8; WOOTING_FEATURE_LEN]) -> io::Result<()> {
+        // SAFETY: `self.file` holds a valid hidraw fd and `report` matches HIDIOCSFEATURE_8 length.
         let res = unsafe { hidiocsfeature_8(self.file.as_raw_fd(), &mut report) };
         if res.is_err() {
             return Err(io::Error::last_os_error());
