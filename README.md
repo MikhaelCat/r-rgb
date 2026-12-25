@@ -5,7 +5,7 @@
 **Universal, low-overhead Rust RGB lighting controller and native Adwaita GUI for all Linux keyboards.**
 
 [![CI](https://github.com/MikhaelCat/r-rgb/actions/workflows/ci.yml/badge.svg)](https://github.com/MikhaelCat/r-rgb/actions)
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
+[![License: All Rights Reserved](https://img.shields.io/badge/License-All%20Rights%20Reserved%20%7C%20No--AI-red.svg?style=flat-square)](LICENSE)
 [![Rust Version](https://img.shields.io/badge/rust-1.75%2B-orange.svg)](https://www.rust-lang.org)
 [![Platform](https://img.shields.io/badge/platform-linux-lightgrey.svg)]()
 [![Presets](https://img.shields.io/badge/effects-50%20presets-purple.svg)](#-50-lighting-presets)
@@ -144,4 +144,4 @@ cargo bench
 
 ## License
 
-Dual-licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at your option.
+**All Rights Reserved — No unauthorized forking, copying, modification, redistribution, or AI/ML training/scraping** without explicit written permission from [MikhaelCat](https://github.com/MikhaelCat). See [`LICENSE`](LICENSE) (including EU DSM Directive Art. 4(3) TDM opt-out).
