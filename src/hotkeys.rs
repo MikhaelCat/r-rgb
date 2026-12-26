@@ -118,10 +118,7 @@ pub fn is_eligible_hotkey_device(
         return false;
     }
     let lower = name.trim().to_ascii_lowercase();
-    if lower == "video bus" || lower.contains("mouse") || lower.contains("ydotoold") {
-        return false;
-    }
-    true
+    !(lower == "video bus" || lower.contains("mouse") || lower.contains("ydotoold"))
 }
 
 pub struct HotkeyWatcher {
