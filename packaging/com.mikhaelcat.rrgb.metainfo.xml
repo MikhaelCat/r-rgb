@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.mikhaelcat.rrgb</id>
+  <name>rrgb</name>
+  <summary>Universal low-overhead RGB lighting controller for Linux keyboards</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>LicenseRef-proprietary</project_license>
+  <description>
+    <p>Native Rust and Libadwaita controller for keyboard, lightbar, and logo RGB lighting on Linux. Includes 50 lighting presets, independent per-zone brightness, event-driven daemon with IPC and hotkey syncing, and FFT audio visualization.</p>
+  </description>
+  <launchable type="desktop-id">com.mikhaelcat.rrgb.desktop</launchable>
+  <url type="homepage">https://github.com/MikhaelCat/r-rgb</url>
+  <releases>
+    <release version="2.2.0" date="2026-12-27"/>
+  </releases>
+</component>

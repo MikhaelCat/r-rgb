@@ -193,18 +193,20 @@ impl Settings {
         if !crate::effects::EFFECTS.iter().any(|e| e.id == self.effect) {
             self.effect = default_effect();
         }
-        if parse_color(&self.color).is_err() {
-            self.color = default_color();
+        match parse_color(&self.color) {
+            Ok(rgb) => self.color = format_color(rgb),
+            Err(_) => self.color = default_color(),
         }
-        if parse_color(&self.highlight).is_err() {
-            self.highlight = default_highlight();
+        match parse_color(&self.highlight) {
+            Ok(rgb) => self.highlight = format_color(rgb),
+            Err(_) => self.highlight = default_highlight(),
         }
-        if let Some(ref bc) = self.bar_color {
-            if parse_color(bc).is_err() {
-                self.bar_color = None;
-            }
-        }
-        if self.fps == 0 || self.fps > 120 {
+        self.bar_color = self
+            .bar_color
+            .as_deref()
+            .and_then(|bc| parse_color(bc).ok())
+            .map(format_color);
+        if self.fps == 0 || self.fps > 60 {
             self.fps = default_fps();
         }
         if self.openrgb_host.trim().is_empty() {

@@ -59,7 +59,7 @@ pub fn match_entry(entry: &HidEntry) -> Option<DiscoveredDevice> {
         capabilities: Capabilities {
             per_key: false,
             zones: 3,
-            hardware_effects: false,
+            hardware_effects: true,
             direct_frames: true,
             color: true,
             is_lightbar: false,
@@ -107,7 +107,23 @@ impl RgbBackend for Msi3ZoneBackend {
     }
 
     fn apply_scene(&mut self, scene: &Scene, settings: &Settings) -> io::Result<()> {
+        self.apply_scene_ex(scene, settings, false)
+    }
+
+    fn apply_scene_ex(
+        &mut self,
+        scene: &Scene,
+        settings: &Settings,
+        force: bool,
+    ) -> io::Result<()> {
+        if force {
+            self.last_zones = None;
+            self.last_mode = None;
+        }
         if !settings.enabled {
+            if !force && self.last_mode == Some(0) {
+                return Ok(());
+            }
             self.send(mode_packet(0))?;
             self.last_mode = Some(0);
             self.last_zones = None;
@@ -144,5 +160,15 @@ impl RgbBackend for Msi3ZoneBackend {
         }
         self.last_zones = Some(frame.zones_3);
         Ok(())
+    }
+
+    fn needs_streaming(&self, settings: &Settings) -> bool {
+        if !settings.enabled {
+            return false;
+        }
+        !matches!(
+            settings.effect.as_str(),
+            "static" | "breathing" | "pulse" | "wave" | "rainbow" | "spectrum"
+        )
     }
 }

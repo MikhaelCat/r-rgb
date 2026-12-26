@@ -55,11 +55,11 @@ pub fn command_report(cmd: u8, p0: u8, p1: u8, p2: u8, p3: u8) -> [u8; WOOTING_F
     [0x00, WOOTING_MAGIC_0, WOOTING_MAGIC_1, cmd, p0, p1, p2, p3]
 }
 
-/// Build a single-key RGB command report (row, col, R, G, B encoded per Wooting 5-6-5 RGB).
+/// Build a single-key RGB command report (row, col, R, G, B rounded to Wooting RGB565).
 pub fn single_color_report(row: u8, col: u8, rgb: (u8, u8, u8)) -> [u8; WOOTING_FEATURE_LEN] {
-    let r5 = (rgb.0 >> 3) as u16;
-    let g6 = (rgb.1 >> 2) as u16;
-    let b5 = (rgb.2 >> 3) as u16;
+    let r5 = ((rgb.0 as u16 * 31 + 127) / 255).min(31);
+    let g6 = ((rgb.1 as u16 * 63 + 127) / 255).min(63);
+    let b5 = ((rgb.2 as u16 * 31 + 127) / 255).min(31);
     let rgb565: u16 = (r5 << 11) | (g6 << 5) | b5;
     let lo = (rgb565 & 0xFF) as u8;
     let hi = (rgb565 >> 8) as u8;
@@ -159,9 +159,23 @@ impl RgbBackend for WootingBackend {
     }
 
     fn apply_scene(&mut self, scene: &Scene, settings: &Settings) -> io::Result<()> {
+        self.apply_scene_ex(scene, settings, false)
+    }
+
+    fn apply_scene_ex(
+        &mut self,
+        scene: &Scene,
+        settings: &Settings,
+        force: bool,
+    ) -> io::Result<()> {
+        if force {
+            self.last_cols = None;
+        }
         if !settings.enabled {
             let black = RgbFrame::solid((0, 0, 0));
-            return self.apply_frame(&black);
+            let res = self.apply_frame(&black);
+            let _ = self.send(reset_all_report());
+            return res;
         }
         let frame = Simulator::new(scene.clone()).render_frame(0.0);
         self.apply_frame(&frame)

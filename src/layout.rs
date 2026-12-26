@@ -7,6 +7,7 @@ pub struct KeySpec {
     pub w: f32,
     pub h: f32,
     pub iso_enter: bool,
+    pub ansi_only: bool,
 }
 
 impl KeySpec {
@@ -19,9 +20,20 @@ impl KeySpec {
             w,
             h,
             iso_enter: false,
+            ansi_only: false,
         }
     }
 }
+
+/// Canonical spatial coordinates for the 6 secondary lightbar & logo zones (`ALC0..ALC5`).
+pub const ALC_ZONE_COORDS: [KeySpec; 6] = [
+    KeySpec::new(0, "ALC0", 1.5, 5.0, 3.0, 0.75), // Left lightbar
+    KeySpec::new(1, "ALC1", 8.25, 5.0, 3.0, 0.75), // Center lightbar
+    KeySpec::new(2, "ALC2", 15.0, 5.0, 3.0, 0.75), // Right lightbar
+    KeySpec::new(3, "ALC3", 9.25, 0.25, 1.0, 1.0), // Logo
+    KeySpec::new(4, "ALC4", 17.5, 5.0, 2.0, 0.75), // Extended lightbar
+    KeySpec::new(5, "ALC5", 9.25, 1.25, 1.0, 1.0), // Logo ext
+];
 
 pub const FN_ROW_HEIGHT: f32 = 0.75;
 pub const NUMPAD_X: f32 = 15.5;
@@ -133,6 +145,18 @@ fn build_keys() -> Vec<KeySpec> {
         w: 1.5,
         h: 2.0,
         iso_enter: true,
+        ansi_only: false,
+    });
+    // Include ANSI backslash/pipe key (`0x31`) for complete ANSI+ISO lighting coverage.
+    keys.push(KeySpec {
+        code: 0x31,
+        label: "\\",
+        x: 13.5,
+        y: y + 1.0,
+        w: 1.5,
+        h: 1.0,
+        iso_enter: false,
+        ansi_only: true,
     });
 
     // Row 3

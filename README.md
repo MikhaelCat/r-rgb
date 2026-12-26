@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/MikhaelCat/r-rgb/actions/workflows/ci.yml/badge.svg)](https://github.com/MikhaelCat/r-rgb/actions)
 [![License: All Rights Reserved](https://img.shields.io/badge/License-All%20Rights%20Reserved%20%7C%20No--AI-red.svg?style=flat-square)](LICENSE)
-[![Rust Version](https://img.shields.io/badge/rust-1.75%2B-orange.svg)](https://www.rust-lang.org)
+[![Rust Version](https://img.shields.io/badge/rust-1.92%2B-orange.svg)](https://www.rust-lang.org)
 [![Platform](https://img.shields.io/badge/platform-linux-lightgrey.svg)]()
 [![Presets](https://img.shields.io/badge/effects-50%20presets-purple.svg)](#-50-lighting-presets)
 [![GTK4 / Libadwaita](https://img.shields.io/badge/GUI-GTK4%20%2B%20Adwaita-blue.svg)](#-native-adwaita-gui)
@@ -26,8 +26,9 @@
 ## Features
 
 - **Universal keyboard support:** One unified controller automatically discovers and drives all connected Linux keyboards (per-key RGB, multi-zone, lightbars/logos, monochrome backlights, and local SDK bridges).
-- **Minimal resource footprint:** Single native Rust binary (~2.7 MB) with cached layout buffers, adaptive redraw loops that drop to **0% idle CPU** on static or hidden views, and zero orphaned subprocesses.
-- **Smart daemon (`rrgb daemon`):** Sleeps completely idle when effects are handled on hardware, and streams smooth frames when software animation is needed.
+- **Minimal resource footprint:** Single native Rust binary (~2.0 MB stripped, optional headless `--no-default-features` build without GTK4/Libadwaita), **0.00% idle CPU**, **~13.5 MiB** private GUI heap (headless Broadway), and **~1.75% CPU** during live animation.
+- **Event-driven daemon (`rrgb daemon`):** Uses `inotify`, Unix domain IPC (`$XDG_RUNTIME_DIR/rrgb-daemon.sock`), USB/HID/input hotplug (`NETLINK_KOBJECT_UEVENT`), and filtered evdev hotkey syncing — sleeping at `poll(-1)` when hardware-offloaded.
+- **Zero-flicker zone control:** Independent `0–100%` keyboard and lightbar/logo brightness sliders (`--kbd` / `--bar` / `--balance` / `--reset-zones`) with scoped dirty-diffing so toggling secondary zones never restarts keyboard effects.
 - **Real 16-band FFT audio visualizer (`rrgb audio`):** Pure-Rust Cooley-Tukey radix-2 FFT with Hann windowing, logarithmic bands (45 Hz – 10 kHz), automatic gain control, and automatic lighting restore on exit.
 - **Terminal truecolor preview (`rrgb preview`):** Live 24-bit ANSI keyboard preview straight inside your shell.
 - **50 lighting presets:** Curated across Core, Sci-Fi, Nature, Space, Ambient, Tactical, and Harmonies, with customizable colors (hex, `#rgb`, or named), brightness, speed, and wave direction.
@@ -45,6 +46,17 @@
 
 ## Installation
 
+### Official Prebuilt Release (No Rust Required)
+Download the latest `x86_64` or `aarch64` tarball from [GitHub Releases](https://github.com/MikhaelCat/r-rgb/releases), verify `SHA256SUMS.txt`, extract, and run:
+```bash
+sudo ./install.sh          # system-wide (/usr/local/bin + udev + systemd)
+# or: ./install.sh --user  # user-local (~/.local/bin + user daemon)
+```
+To remove cleanly (preserving `~/.config/rrgb`):
+```bash
+sudo ./uninstall.sh        # or: ./uninstall.sh --user
+```
+
 ### Arch Linux / CachyOS / Manjaro
 ```bash
 git clone https://github.com/MikhaelCat/r-rgb.git
@@ -52,15 +64,17 @@ cd r-rgb
 makepkg -si
 ```
 
-### Ubuntu / Debian / Fedora / openSUSE
+### Build From Source (Ubuntu / Debian / Fedora / openSUSE)
 Install GTK4 and Libadwaita development headers (`libgtk-4-dev libadwaita-1-dev` on Debian/Ubuntu, `gtk4-devel libadwaita-devel` on Fedora/openSUSE), then run:
 ```bash
 git clone https://github.com/MikhaelCat/r-rgb.git
 cd r-rgb
-sudo ./install.sh
+sudo ./install.sh --build
+# Headless CLI/daemon build without GTK4/Libadwaita:
+cargo build --release --locked --no-default-features
 ```
 
-This installs `/usr/local/bin/rrgb`, shell completions (bash, zsh, fish), udev rules (`packaging/50-rrgb.rules`), and sandboxed systemd boot/resume restore units.
+This installs the binary, shell completions (bash, zsh, fish), desktop entry & icon, udev rules (`packaging/50-rrgb.rules`), and sandboxed systemd units.
 
 ---
 
@@ -78,6 +92,9 @@ rrgb set aurora -s 60 -d right
 rrgb set static -c "#0ff" -b 80
 rrgb set wave -c cyan --bar-color gold        # Separate primary and secondary zone colors
 rrgb set static -c red --save-only            # Save config without an attached keyboard
+rrgb brightness --kbd 15                      # Scale keyboard zone independently (0-100)
+rrgb brightness --bar 50                      # Scale lightbar/logo zone independently (0-100)
+rrgb brightness --reset-zones                 # Reset both zones to 100% / 100%
 
 # Brightness
 rrgb brightness                               # Print current brightness

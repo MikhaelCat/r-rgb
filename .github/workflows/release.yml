@@ -10,8 +10,16 @@ permissions:
 
 jobs:
   build-release:
-    name: Build Release Binary & Package
-    runs-on: ubuntu-latest
+    name: Build Release Binary & Package (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -24,25 +32,59 @@ jobs:
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Build release binary
-        run: cargo build --release
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
 
-      - name: Package tarball
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package tarball & checksums
         run: |
           VERSION=${GITHUB_REF#refs/tags/}
-          mkdir -p staging/rrgb-$VERSION
-          cp target/release/rrgb staging/rrgb-$VERSION/
-          cp packaging/50-rrgb.rules staging/rrgb-$VERSION/
-          cp packaging/rrgb.service staging/rrgb-$VERSION/
-          cp packaging/rrgb-restore.service staging/rrgb-$VERSION/
-          cp README.md staging/rrgb-$VERSION/
-          cp CHANGELOG.md staging/rrgb-$VERSION/
-          cp LICENSE-MIT staging/rrgb-$VERSION/
-          cp install.sh staging/rrgb-$VERSION/
-          chmod +x staging/rrgb-$VERSION/install.sh
+          OUT="rrgb-${{ matrix.arch }}-linux-$VERSION"
+          mkdir -p "staging/$OUT"
+          cp target/release/rrgb "staging/$OUT/"
+          cp packaging/50-rrgb.rules "staging/$OUT/"
+          cp packaging/rrgb.service "staging/$OUT/"
+          cp packaging/rrgb-daemon.service "staging/$OUT/"
+          cp packaging/rrgb-restore.service "staging/$OUT/"
+          cp packaging/com.mikhaelcat.rrgb.desktop "staging/$OUT/"
+          cp packaging/com.mikhaelcat.rrgb.metainfo.xml "staging/$OUT/"
+          cp assets/com.mikhaelcat.rrgb.svg "staging/$OUT/"
+          cp README.md "staging/$OUT/"
+          cp CHANGELOG.md "staging/$OUT/"
+          cp LICENSE "staging/$OUT/"
+          cp install.sh "staging/$OUT/"
+          cp uninstall.sh "staging/$OUT/"
+          chmod +x "staging/$OUT/install.sh" "staging/$OUT/uninstall.sh"
           cd staging
-          tar -czvf ../rrgb-x86_64-linux-$VERSION.tar.gz rrgb-$VERSION
+          tar -czvf "../$OUT.tar.gz" "$OUT"
           cd ..
+          sha256sum "$OUT.tar.gz" > "$OUT.tar.gz.sha256"
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.arch }}
+          path: |
+            rrgb-${{ matrix.arch }}-linux-*.tar.gz
+            rrgb-${{ matrix.arch }}-linux-*.tar.gz.sha256
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+
+      - name: Combine SHA256SUMS.txt
+        run: cat rrgb-*.tar.gz.sha256 > SHA256SUMS.txt
 
       - name: Extract release notes from CHANGELOG.md
         run: |
@@ -59,7 +101,9 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: rrgb-x86_64-linux-*.tar.gz
+          files: |
+            rrgb-*-linux-*.tar.gz
+            SHA256SUMS.txt
           body_path: release_notes.md
           generate_release_notes: true
         env:

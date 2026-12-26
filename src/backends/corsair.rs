@@ -152,6 +152,20 @@ impl CorsairBackend {
     fn send(&mut self, pkt: [u8; CORSAIR_PACKET_LEN]) -> io::Result<()> {
         self.writer.send_packet(&pkt)
     }
+
+    fn frame_digest(colors: &[(u8, u8, u8)]) -> [(u8, u8, u8); 3] {
+        // Compute a compact order-sensitive 3-bucket FNV-1a digest packed into [(u8,u8,u8); 3]
+        // without changing struct layout while detecting per-key changes inside uniform averages.
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &(r, g, b) in colors {
+            for byte in [r, g, b] {
+                h ^= byte as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+        }
+        let b = h.to_le_bytes();
+        [(b[0], b[1], b[2]), (b[3], b[4], b[5]), (b[6], b[7], 0xA5)]
+    }
 }
 
 impl RgbBackend for CorsairBackend {
@@ -160,6 +174,18 @@ impl RgbBackend for CorsairBackend {
     }
 
     fn apply_scene(&mut self, scene: &Scene, settings: &Settings) -> io::Result<()> {
+        self.apply_scene_ex(scene, settings, false)
+    }
+
+    fn apply_scene_ex(
+        &mut self,
+        scene: &Scene,
+        settings: &Settings,
+        force: bool,
+    ) -> io::Result<()> {
+        if force {
+            self.last_zones_3 = None;
+        }
         if !settings.enabled {
             return self.apply_frame(&RgbFrame::solid((0, 0, 0)));
         }
@@ -168,27 +194,34 @@ impl RgbBackend for CorsairBackend {
     }
 
     fn apply_frame(&mut self, frame: &RgbFrame) -> io::Result<()> {
-        if self.last_zones_3 == Some(frame.zones_3) {
-            return Ok(());
-        }
         if self.is_bragi {
+            let colors: [(u8, u8, u8); 19] =
+                std::array::from_fn(|i| frame.sample_normalized(i as f32 / 18.0));
+            let digest = Self::frame_digest(&colors);
+            if self.last_zones_3 == Some(digest) {
+                return Ok(());
+            }
             let mut stream = [0u8; 57];
-            for i in 0..19 {
-                let (r, g, b) = frame.sample_normalized(i as f32 / 18.0);
+            for (i, &(r, g, b)) in colors.iter().enumerate() {
                 stream[i * 3] = r;
                 stream[i * 3 + 1] = g;
                 stream[i * 3 + 2] = b;
             }
             self.send(bragi_write_packet(&stream))?;
-            self.last_zones_3 = Some(frame.zones_3);
+            self.last_zones_3 = Some(digest);
             return Ok(());
         }
 
+        let colors: [(u8, u8, u8); 60] =
+            std::array::from_fn(|i| frame.sample_normalized(i as f32 / 59.0));
+        let digest = Self::frame_digest(&colors);
+        if self.last_zones_3 == Some(digest) {
+            return Ok(());
+        }
         let mut r_ch = [0u8; 60];
         let mut g_ch = [0u8; 60];
         let mut b_ch = [0u8; 60];
-        for i in 0..60 {
-            let (r, g, b) = frame.sample_normalized(i as f32 / 59.0);
+        for (i, &(r, g, b)) in colors.iter().enumerate() {
             r_ch[i] = r;
             g_ch[i] = g;
             b_ch[i] = b;
@@ -197,7 +230,7 @@ impl RgbBackend for CorsairBackend {
         self.send(legacy_channel_packet(2, &g_ch))?;
         self.send(legacy_channel_packet(3, &b_ch))?;
         self.send(legacy_commit_packet())?;
-        self.last_zones_3 = Some(frame.zones_3);
+        self.last_zones_3 = Some(digest);
         Ok(())
     }
 }

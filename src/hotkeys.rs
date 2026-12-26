@@ -161,9 +161,14 @@ impl HotkeyWatcher {
             let cap_rel =
                 fs::read_to_string(node.join("device/capabilities/rel")).unwrap_or_default();
 
-            let has_kbdillum = [KEY_KBDILLUMTOGGLE, KEY_KBDILLUMDOWN, KEY_KBDILLUMUP]
-                .iter()
-                .any(|&kc| key_capability_has(&cap_key, kc));
+            let has_kbdillum = [
+                KEY_KBDILLUMTOGGLE,
+                KEY_KBDILLUMDOWN,
+                KEY_KBDILLUMUP,
+                KEY_BRIGHTNESS_CYCLE,
+            ]
+            .iter()
+            .any(|&kc| key_capability_has(&cap_key, kc));
             let has_ev_rel = rel_capability_has_pointer(&cap_rel);
             let has_btn_mouse = key_capability_has(&cap_key, BTN_MOUSE);
 
@@ -196,6 +201,24 @@ impl HotkeyWatcher {
         Self { files, pollfds }
     }
 
+    /// Re-scan `/sys/class/input` after USB/device hotplug events.
+    pub fn rescan(&mut self) {
+        *self = Self::open_all();
+    }
+
+    /// Construct a `HotkeyWatcher` from pre-opened files (useful for unit/integration tests).
+    pub fn from_files(files: Vec<File>) -> Self {
+        let pollfds = files
+            .iter()
+            .map(|f| libc::pollfd {
+                fd: f.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            })
+            .collect();
+        Self { files, pollfds }
+    }
+
     pub fn device_count(&self) -> usize {
         self.files.len()
     }
@@ -216,44 +239,96 @@ impl HotkeyWatcher {
         }
     }
 
-    fn drain_file(file: &mut File) -> Option<BrightnessAction> {
+    fn drain_file(file: &mut File) -> (Option<BrightnessAction>, bool) {
         let mut buf = [0u8; INPUT_EVENT_SIZE];
         let mut result = None;
-        while file.read_exact(&mut buf).is_ok() {
-            // SAFETY: `buf` has exact size `INPUT_EVENT_SIZE` and we read an unaligned `input_event`.
-            let ev: libc::input_event =
-                unsafe { std::ptr::read_unaligned(buf.as_ptr() as *const libc::input_event) };
-            // Only trigger on key press (value == 1), ignore release (0) and repeat (2)
-            if ev.type_ == EV_KEY && ev.value == 1 {
-                if let Some(action) = map_keycode(ev.code) {
-                    result = Some(action);
+        let mut disconnected = false;
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => {
+                    disconnected = true;
+                    break;
+                }
+                Ok(n) if n == INPUT_EVENT_SIZE => {
+                    // SAFETY: `buf` has exact size `INPUT_EVENT_SIZE` and we read an unaligned `input_event`.
+                    let ev: libc::input_event = unsafe {
+                        std::ptr::read_unaligned(buf.as_ptr() as *const libc::input_event)
+                    };
+                    // Only trigger on key press (value == 1), ignore release (0) and repeat (2)
+                    if ev.type_ == EV_KEY && ev.value == 1 {
+                        if let Some(action) = map_keycode(ev.code) {
+                            result = Some(action);
+                        }
+                    }
+                }
+                Ok(_) => break,
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(ref e) => {
+                    if matches!(e.raw_os_error(), Some(libc::ENODEV) | Some(libc::EIO)) {
+                        disconnected = true;
+                    }
+                    break;
                 }
             }
         }
-        result
+        (result, disconnected)
     }
 
-    /// Drain pending events from all watched evdev FDs with zero heap allocations.
+    fn drop_indices(&mut self, mut dead: Vec<usize>) {
+        if dead.is_empty() {
+            return;
+        }
+        dead.sort_unstable();
+        dead.dedup();
+        for idx in dead.into_iter().rev() {
+            if idx < self.files.len() {
+                self.files.swap_remove(idx);
+            }
+            if idx < self.pollfds.len() {
+                self.pollfds.swap_remove(idx);
+            }
+        }
+    }
+
+    /// Drain pending events from all watched evdev FDs, dropping disconnected ones.
     pub fn drain_events(&mut self) -> Option<BrightnessAction> {
         let mut result = None;
-        for file in &mut self.files {
-            if let Some(action) = Self::drain_file(file) {
-                result = Some(action);
+        let mut dead = Vec::new();
+        for (idx, file) in self.files.iter_mut().enumerate() {
+            let (action, disc) = Self::drain_file(file);
+            if let Some(a) = action {
+                result = Some(a);
+            }
+            if disc {
+                dead.push(idx);
             }
         }
+        self.drop_indices(dead);
         result
     }
 
-    /// Drain only evdev FDs whose matching `pollfd` has `POLLIN` set (zero heap allocations).
+    /// Drain ready evdev FDs and drop any disconnected/errored FDs to prevent `poll()` spin loops.
     pub fn drain_ready_pollfds(&mut self, pollfds: &[libc::pollfd]) -> Option<BrightnessAction> {
         let mut result = None;
-        for (file, pfd) in self.files.iter_mut().zip(pollfds.iter()) {
+        let mut dead = Vec::new();
+        for (idx, (file, pfd)) in self.files.iter_mut().zip(pollfds.iter()).enumerate() {
+            let errored = (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0;
+            if errored {
+                dead.push(idx);
+                continue;
+            }
             if (pfd.revents & libc::POLLIN) != 0 {
-                if let Some(action) = Self::drain_file(file) {
-                    result = Some(action);
+                let (action, disc) = Self::drain_file(file);
+                if let Some(a) = action {
+                    result = Some(a);
+                }
+                if disc {
+                    dead.push(idx);
                 }
             }
         }
+        self.drop_indices(dead);
         result
     }
 
@@ -283,13 +358,24 @@ impl HotkeyWatcher {
         }
 
         let mut result = None;
+        let mut dead = Vec::new();
         for i in 0..self.files.len() {
-            if (self.pollfds[i].revents & libc::POLLIN) != 0 {
-                if let Some(action) = Self::drain_file(&mut self.files[i]) {
-                    result = Some(action);
+            let rev = self.pollfds[i].revents;
+            if (rev & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                dead.push(i);
+                continue;
+            }
+            if (rev & libc::POLLIN) != 0 {
+                let (action, disc) = Self::drain_file(&mut self.files[i]);
+                if let Some(a) = action {
+                    result = Some(a);
+                }
+                if disc {
+                    dead.push(i);
                 }
             }
         }
+        self.drop_indices(dead);
         result
     }
 }

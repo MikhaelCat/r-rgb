@@ -1,0 +1,25 @@
+name: Bug report
+description: Report a bug, flicker, crash, or incorrect lighting behavior in rrgb
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the issue and steps to reproduce.
+    validations:
+      required: true
+  - type: textarea
+    id: check
+    attributes:
+      label: Output of `rrgb check`
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: rrgb version & distro
+      placeholder: "rrgb 2.2.0 / Arch Linux / Wayland"
+    validations:
+      required: true

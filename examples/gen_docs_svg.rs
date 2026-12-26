@@ -132,7 +132,7 @@ fn main() -> std::io::Result<()> {
     );
     let _ = writeln!(
         hero,
-        r##"  <text x="36" y="34" fill="#f8fafc" font-family="ui-sans-serif,system-ui,sans-serif" font-size="18" font-weight="700">rrgb v2.1</text>"##
+        r##"  <text x="36" y="34" fill="#f8fafc" font-family="ui-sans-serif,system-ui,sans-serif" font-size="18" font-weight="700">rrgb v2.2</text>"##
     );
     let _ = writeln!(
         hero,

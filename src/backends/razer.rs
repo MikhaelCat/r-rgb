@@ -245,6 +245,18 @@ impl RgbBackend for RazerBackend {
     }
 
     fn apply_scene(&mut self, scene: &Scene, settings: &Settings) -> io::Result<()> {
+        self.apply_scene_ex(scene, settings, false)
+    }
+
+    fn apply_scene_ex(
+        &mut self,
+        scene: &Scene,
+        settings: &Settings,
+        force: bool,
+    ) -> io::Result<()> {
+        if force {
+            self.last_brightness = None;
+        }
         if !settings.enabled {
             self.send(brightness_report(self.tx, 0))?;
             self.last_brightness = Some(0);

@@ -373,6 +373,18 @@ impl RgbBackend for OpenRgbBackend {
     }
 
     fn apply_scene(&mut self, scene: &Scene, settings: &Settings) -> io::Result<()> {
+        self.apply_scene_ex(scene, settings, false)
+    }
+
+    fn apply_scene_ex(
+        &mut self,
+        scene: &Scene,
+        settings: &Settings,
+        force: bool,
+    ) -> io::Result<()> {
+        if force {
+            self.custom_mode_set = false;
+        }
         let caps = self.info.capabilities;
         let off = !settings.enabled
             || (caps.is_logo && !settings.logo_enabled)

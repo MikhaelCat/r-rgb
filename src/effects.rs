@@ -799,8 +799,8 @@ fn align_effect_periods(scene: &mut Scene) {
     }
 }
 
-/// Ensure every preset whose metadata advertises `uses_direction: true`
-/// genuinely applies the user's chosen wave `direction` and `wave_size`.
+/// Apply user `direction` and `wave_size` to presets that declare `uses_direction: true`,
+/// preserving bespoke waves when on the default direction and keeping `wave: None` accent slots.
 fn apply_user_wave(scene: &mut Scene, settings: &Settings) {
     let uses_dir = EFFECTS
         .iter()
@@ -810,9 +810,25 @@ fn apply_user_wave(scene: &mut Scene, settings: &Settings) {
     if !uses_dir {
         return;
     }
-    let wave = get_wave(settings);
+    let user_wave = get_wave(settings);
+    let has_only_none_waves = scene.effects.values().all(|e| e.wave.is_none());
+    let preserve_default_wave = settings.direction == "right"
+        && matches!(
+            settings.effect.as_str(),
+            "matrix" | "ocean" | "galaxy" | "emerald" | "golden" | "inferno"
+        );
     for eff in scene.effects.values_mut() {
-        eff.wave = Some(wave);
+        // Keep deliberate non-wave accent slots (wave: None) intact unless no slot had a wave yet.
+        if eff.wave.is_none() && !has_only_none_waves {
+            continue;
+        }
+        if preserve_default_wave {
+            if let Some(ref mut w) = eff.wave {
+                w.wavelength = settings.wave_size;
+            }
+        } else {
+            eff.wave = Some(user_wave);
+        }
     }
 }
 
@@ -2627,15 +2643,6 @@ pub struct CompiledEffect {
     pub total: u16,
 }
 
-const ALC_ZONE_COORDS: [layout::KeySpec; 6] = [
-    layout::KeySpec::new(0, "ALC0", 1.5, 5.0, 3.0, 0.75), // Left lightbar
-    layout::KeySpec::new(1, "ALC1", 8.25, 5.0, 3.0, 0.75), // Center lightbar
-    layout::KeySpec::new(2, "ALC2", 15.0, 5.0, 3.0, 0.75), // Right lightbar
-    layout::KeySpec::new(3, "ALC3", 9.25, 0.25, 1.0, 1.0), // Logo
-    layout::KeySpec::new(4, "ALC4", 17.5, 5.0, 2.0, 0.75), // Extended lightbar
-    layout::KeySpec::new(5, "ALC5", 9.25, 1.25, 1.0, 1.0), // Logo ext
-];
-
 pub struct Simulator {
     pub scene: Scene,
     compiled_effects: [Option<CompiledEffect>; protocol::MAX_EFFECT_SLOTS],
@@ -2726,7 +2733,7 @@ impl Simulator {
         for zid in 0..6 {
             if alc_keys[zid].mode == protocol::MODE_EFFECT {
                 if let Some(effect) = scene.effects.get(&alc_keys[zid].effect) {
-                    alc_delays[zid] = Self::calc_delay(&ALC_ZONE_COORDS[zid], effect);
+                    alc_delays[zid] = Self::calc_delay(&layout::ALC_ZONE_COORDS[zid], effect);
                 }
             }
         }

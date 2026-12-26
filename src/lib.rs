@@ -2,6 +2,7 @@ pub mod audio;
 pub mod backends;
 pub mod device;
 pub mod effects;
+#[cfg(feature = "gui")]
 pub mod gui;
 pub mod hotkeys;
 pub mod ipc;

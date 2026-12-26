@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Usage & CLI guide
+    url: https://github.com/MikhaelCat/r-rgb#readme
+    about: Note: repository is All Rights Reserved (no unauthorized forks/PRs); bug reports and hardware onboarding issues are welcome here.

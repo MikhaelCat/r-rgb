@@ -121,15 +121,6 @@ pub fn match_entry(entry: &HidEntry) -> Option<DiscoveredDevice> {
     })
 }
 
-const ALC_ZONE_COORDS: [layout::KeySpec; 6] = [
-    layout::KeySpec::new(0, "ALC0", 1.5, 5.0, 3.0, 0.75),
-    layout::KeySpec::new(1, "ALC1", 8.25, 5.0, 3.0, 0.75),
-    layout::KeySpec::new(2, "ALC2", 15.0, 5.0, 3.0, 0.75),
-    layout::KeySpec::new(3, "ALC3", 9.25, 0.25, 1.0, 1.0),
-    layout::KeySpec::new(4, "ALC4", 17.5, 5.0, 2.0, 0.75),
-    layout::KeySpec::new(5, "ALC5", 9.25, 1.25, 1.0, 1.0),
-];
-
 #[inline]
 fn fnv1a_update(hash: &mut u64, bytes: &[u8]) {
     for &b in bytes {
@@ -141,7 +132,7 @@ fn fnv1a_update(hash: &mut u64, bytes: &[u8]) {
 fn eval_effect_at_zero(effect: &Effect, zone_idx: usize) -> (u8, u8, u8) {
     let delay = match &effect.wave {
         Some(wave) if wave.along_x || wave.along_y => {
-            let (kx, ky) = layout::normalized_center(&ALC_ZONE_COORDS[zone_idx]);
+            let (kx, ky) = layout::normalized_center(&layout::ALC_ZONE_COORDS[zone_idx]);
             let dx = if wave.along_x {
                 (kx - wave.x) * protocol::WAVE_X_MAX as f32
             } else {

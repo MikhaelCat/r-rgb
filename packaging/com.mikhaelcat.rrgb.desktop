@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=rrgb
+Comment=Universal low-overhead RGB lighting controller for Linux keyboards
+Exec=rrgb gui
+Icon=com.mikhaelcat.rrgb
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=rgb;keyboard;backlight;lighting;led;
+StartupNotify=true

@@ -29,6 +29,8 @@ pub enum IpcCommand {
     ApplyForce,
     ApplyTransient(Box<Settings>),
     HoldPause,
+    Rescan,
+    GetStatus,
 }
 
 pub fn socket_path_in(dir: &Path) -> PathBuf {
@@ -92,6 +94,10 @@ pub fn parse_command(raw_line: &str) -> Result<IpcCommand, String> {
         Ok(IpcCommand::ApplyForce)
     } else if line == "HOLD_PAUSE" {
         Ok(IpcCommand::HoldPause)
+    } else if line == "RESCAN" {
+        Ok(IpcCommand::Rescan)
+    } else if line == "GET_STATUS" {
+        Ok(IpcCommand::GetStatus)
     } else if let Some(json) = line.strip_prefix("APPLY_TRANSIENT ") {
         let mut settings: Settings = serde_json::from_str(json)
             .map_err(|e| format!("invalid APPLY_TRANSIENT JSON: {}", e))?;
@@ -229,10 +235,9 @@ impl IpcServer {
     /// Process ready client FDs matching `client_pollfds` (same order as `append_client_pollfds`).
     pub fn process_clients<F>(&mut self, client_pollfds: &[libc::pollfd], mut on_command: F)
     where
-        F: FnMut(IpcCommand) -> Result<(), String>,
+        F: FnMut(IpcCommand) -> Result<Option<String>, String>,
     {
         let mut to_remove = Vec::new();
-        let mut clear_all_pauses = false;
         let count = self.clients.len().min(client_pollfds.len());
 
         for (idx, pfd) in client_pollfds.iter().enumerate().take(count) {
@@ -296,7 +301,7 @@ impl IpcServer {
                     Ok(IpcCommand::HoldPause) => {
                         self.clients[idx].holding_pause = true;
                         match on_command(IpcCommand::HoldPause) {
-                            Ok(()) => {
+                            Ok(_) => {
                                 if !self.clients[idx].send_reply("OK\n") {
                                     eof_or_err = true;
                                     break;
@@ -309,10 +314,11 @@ impl IpcServer {
                         }
                     }
                     Ok(cmd @ (IpcCommand::Apply | IpcCommand::ApplyForce)) => {
+                        // Only release pause on the issuing client so unrelated PauseGuard holders stay active.
                         self.clients[idx].holding_pause = false;
-                        clear_all_pauses = true;
                         let reply = match on_command(cmd) {
-                            Ok(()) => "OK\n".to_string(),
+                            Ok(Some(body)) => format!("{}\n", body),
+                            Ok(None) => "OK\n".to_string(),
                             Err(msg) => format!("ERR {}\n", msg),
                         };
                         if !self.clients[idx].send_reply(&reply) {
@@ -320,9 +326,14 @@ impl IpcServer {
                             break;
                         }
                     }
-                    Ok(cmd @ IpcCommand::ApplyTransient(_)) => {
+                    Ok(
+                        cmd @ (IpcCommand::ApplyTransient(_)
+                        | IpcCommand::Rescan
+                        | IpcCommand::GetStatus),
+                    ) => {
                         let reply = match on_command(cmd) {
-                            Ok(()) => "OK\n".to_string(),
+                            Ok(Some(body)) => format!("{}\n", body),
+                            Ok(None) => "OK\n".to_string(),
                             Err(msg) => format!("ERR {}\n", msg),
                         };
                         if !self.clients[idx].send_reply(&reply) {
@@ -341,12 +352,6 @@ impl IpcServer {
 
             if eof_or_err || (revents & libc::POLLHUP) != 0 {
                 to_remove.push(idx);
-            }
-        }
-
-        if clear_all_pauses {
-            for client in &mut self.clients {
-                client.holding_pause = false;
             }
         }
 
@@ -492,4 +497,26 @@ pub fn hold_pause_at(path: &Path) -> io::Result<PauseGuard> {
     let (stream, reply) = send_command_at(path, "HOLD_PAUSE")?;
     expect_ok(&reply)?;
     Ok(PauseGuard { _stream: stream })
+}
+
+pub fn notify_rescan() -> io::Result<()> {
+    notify_rescan_at(&default_socket_path())
+}
+
+pub fn notify_rescan_at(path: &Path) -> io::Result<()> {
+    let (_, reply) = send_command_at(path, "RESCAN")?;
+    expect_ok(&reply)
+}
+
+pub fn get_status() -> io::Result<String> {
+    get_status_at(&default_socket_path())
+}
+
+pub fn get_status_at(path: &Path) -> io::Result<String> {
+    let (_, reply) = send_command_at(path, "GET_STATUS")?;
+    if let Some(msg) = reply.strip_prefix("ERR ") {
+        Err(io::Error::other(msg.to_string()))
+    } else {
+        Ok(reply)
+    }
 }

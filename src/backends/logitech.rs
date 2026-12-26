@@ -236,20 +236,31 @@ impl LogitechBackend {
     }
 
     fn query_feature(file: &mut File, feature_id: u16) -> Option<u8> {
-        let req = feature_lookup_packet(0xFF, feature_id);
-        file.write_all(&req).ok()?;
         let mut resp = [0u8; 64];
-        for _ in 0..8 {
-            thread::sleep(Duration::from_millis(5));
-            if let Ok(n) = file.read(&mut resp) {
-                if n >= 5
-                    && (resp[0] == HIDPP_LONG_REPORT_ID || resp[0] == 0x10)
-                    && resp[1] == 0xFF
-                    && resp[2] == 0x00
-                    && resp[3] == 0x01
-                    && resp[4] != 0
-                {
-                    return Some(resp[4]);
+        // Drain any stale queued reports before sending our feature probe.
+        while file.read(&mut resp).is_ok() {}
+        // Probe direct USB device index (0xFF), then receiver child indices (0x01..=0x06).
+        for dev_idx in [0xFFu8, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06] {
+            let req = feature_lookup_packet(dev_idx, feature_id);
+            if file.write_all(&req).is_err() {
+                continue;
+            }
+            for _ in 0..4 {
+                thread::sleep(Duration::from_millis(5));
+                if let Ok(n) = file.read(&mut resp) {
+                    if n >= 5
+                        && (resp[0] == HIDPP_LONG_REPORT_ID || resp[0] == 0x10)
+                        && resp[1] == dev_idx
+                        && resp[2] == 0x00
+                        && resp[3] == 0x01
+                        && resp[4] != 0
+                    {
+                        return Some(resp[4]);
+                    }
+                    // Reject HID++ error frames explicitly instead of treating them as success.
+                    if n >= 4 && resp[1] == dev_idx && (resp[2] == 0xFF || resp[2] == 0x8F) {
+                        break;
+                    }
                 }
             }
         }
@@ -288,6 +299,15 @@ impl RgbBackend for LogitechBackend {
     }
 
     fn apply_scene(&mut self, scene: &Scene, settings: &Settings) -> io::Result<()> {
+        self.apply_scene_ex(scene, settings, false)
+    }
+
+    fn apply_scene_ex(
+        &mut self,
+        scene: &Scene,
+        settings: &Settings,
+        _force: bool,
+    ) -> io::Result<()> {
         if self.is_g213 {
             let sim = Simulator::new(scene.clone());
             let frame = sim.render_frame(0.0);

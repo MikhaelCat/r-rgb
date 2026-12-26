@@ -162,7 +162,13 @@ impl SysfsLedBackend {
     }
 
     fn write_level(&mut self, level: f32) -> io::Result<()> {
-        let scaled = (level.clamp(0.0, 1.0) * self.max_brightness as f32).round() as u32;
+        let clamped = level.clamp(0.0, 1.0);
+        let mut scaled = (clamped * self.max_brightness as f32).round() as u32;
+        // On coarse kernel backlights (e.g. max_brightness <= 10), preserve a visible step
+        // whenever a non-zero enabled brightness is requested instead of rounding to off ("0").
+        if clamped > 0.005 && scaled == 0 && self.max_brightness > 0 && self.max_brightness <= 10 {
+            scaled = 1;
+        }
         if self.last_brightness == Some(scaled) {
             return Ok(());
         }
@@ -188,6 +194,19 @@ impl RgbBackend for SysfsLedBackend {
     }
 
     fn apply_scene(&mut self, scene: &Scene, settings: &Settings) -> io::Result<()> {
+        self.apply_scene_ex(scene, settings, false)
+    }
+
+    fn apply_scene_ex(
+        &mut self,
+        scene: &Scene,
+        settings: &Settings,
+        force: bool,
+    ) -> io::Result<()> {
+        if force {
+            self.last_brightness = None;
+            self.last_rgb = None;
+        }
         let caps = self.info.capabilities;
         let off = !settings.enabled
             || (caps.is_logo && !settings.logo_enabled)

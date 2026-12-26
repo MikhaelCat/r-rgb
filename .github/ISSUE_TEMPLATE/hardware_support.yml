@@ -1,0 +1,19 @@
+name: Hardware support request
+description: Share `rrgb check` and HID descriptor details for an unsupported keyboard or lightbar
+labels: ["hardware"]
+body:
+  - type: textarea
+    id: check
+    attributes:
+      label: Output of `rrgb check`
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: lsusb
+    attributes:
+      label: VID:PID & HID interface details
+      description: Paste relevant lines from `lsusb` or `/sys/bus/hid/devices/`.
+      render: text
+    validations:
+      required: true

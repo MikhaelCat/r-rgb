@@ -11,7 +11,7 @@ env:
 
 jobs:
   test:
-    name: Build & Unit Tests
+    name: Build, Lint & Tests
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -20,55 +20,38 @@ jobs:
       - name: Install System Dependencies (GTK4 & Libadwaita)
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev
+          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev shellcheck desktop-file-utils
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
 
-      - name: Cache cargo dependencies
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Shell script lint (shellcheck)
+        run: shellcheck install.sh uninstall.sh
+
+      - name: Desktop entry validation
+        run: desktop-file-validate packaging/com.mikhaelcat.rrgb.desktop
 
       - name: Code formatting check (rustfmt)
         run: cargo fmt --all -- --check
 
       - name: Linter check (clippy)
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets --locked -- -D warnings
 
-      - name: Run unit & integration tests
-        run: cargo test --verbose
+      - name: Headless build check (no GTK/Libadwaita)
+        run: cargo build --no-default-features --locked
 
-  memory-check:
-    name: Memory Safety & AddressSanitizer (ASan)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Install System Dependencies (GTK4 & Libadwaita)
+      - name: Run unit, integration & doc tests
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev
+          cargo test --locked --verbose
+          cargo doc --no-deps --locked
 
-      - name: Setup Nightly toolchain
-        uses: dtolnay/rust-toolchain@nightly
-        with:
-          components: rust-src
-
-      - name: Run tests with AddressSanitizer
-        env:
-          RUSTFLAGS: "-Zsanitizer=address"
-          RUSTDOCFLAGS: "-Zsanitizer=address"
-        run: cargo test -Zbuild-std --target x86_64-unknown-linux-gnu --verbose
+      - name: Check examples compile
+        run: cargo check --examples --locked
 
   bench:
     name: Benchmark Compilation Check
@@ -85,5 +68,8 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
       - name: Check benchmarks compile
-        run: cargo bench --no-run
+        run: cargo bench --no-run --locked

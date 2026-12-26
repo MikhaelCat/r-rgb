@@ -222,8 +222,10 @@ fn i18n(lang: Language) -> I18n {
             bar_brightness: "Полоска и логотип",
             bar_brightness_tip: "Яркость полоски и логотипа от 0% (выкл) до 100%",
             zone_sync_reset_tip: "Сбросить баланс зон 1:1 (100% / 100%)",
-            zone_sync_100_15_tip: "Компенсация сдвига Fn+F8: когда клавиатура на 100%, а полоска ~15% (ставит клавиатуру на 15%)",
-            zone_sync_50_100_tip: "Компенсация 2× Fn+F8: когда клавиатура ~50%, а полоска 100% (ставит полоску на 50%)",
+            zone_sync_100_15_tip:
+                "Пресет 100:15 — приглушить клавиши до 15%, если полоска аппаратно слабее",
+            zone_sync_50_100_tip:
+                "Пресет 50:100 — приглушить полоску до 50%, если клавиши аппаратно на ~50%",
             zones_group: "Зоны подсветки",
             lightbar_sub: "Включить или полностью отключить фронтальную полоску",
             logo_sub: "Включить или полностью отключить значок / логотип",
@@ -272,8 +274,10 @@ fn i18n(lang: Language) -> I18n {
             bar_brightness: "Lightbar & logo",
             bar_brightness_tip: "Lightbar and logo brightness from 0% (off) to 100%",
             zone_sync_reset_tip: "Reset zone scaling 1:1 (100% / 100%)",
-            zone_sync_100_15_tip: "Compensate Fn+F8 offset when keys are 100% and lightbar is ~15% (sets keys to 15%)",
-            zone_sync_50_100_tip: "Compensate 2x Fn+F8 offset when keys are ~50% and lightbar is 100% (sets bar to 50%)",
+            zone_sync_100_15_tip:
+                "Preset 100:15 — dim keys to 15% when secondary strip is dimmer at hardware level",
+            zone_sync_50_100_tip:
+                "Preset 50:100 — dim secondary strip to 50% when keys are at ~50% hardware level",
             zones_group: "Lighting zones",
             lightbar_sub: "Turn the secondary lightbar strip completely on or off",
             logo_sub: "Turn the lid emblem / logo lighting on or off",
@@ -789,6 +793,9 @@ impl DeckCache {
             self.keys.reserve(layout_keys.len() - self.keys.capacity());
         }
         for k in layout_keys {
+            if k.ansi_only {
+                continue;
+            }
             let kx = (pad_x + k.x * scale_x + 1.2).round();
             let ky = (pad_y + k.y * scale_y + 1.2).round();
             let kw = (k.w * scale_x - 2.6).max(4.0).round();
@@ -1030,8 +1037,8 @@ mod deck_widget {
                 for k in &cache.keys {
                     let (r, g, b) = if audio_enabled {
                         let level = audio_bands[k.band_idx];
-                        if level >= k.cy_thresh && level > 0.03 {
-                            heat_color(level, (audio_bright * kbd_mul).max(0.05))
+                        if level >= k.cy_thresh && level > 0.03 && kbd_mul > 0.005 {
+                            heat_color(level, audio_bright * kbd_mul)
                         } else {
                             continue;
                         }
@@ -1078,10 +1085,7 @@ mod deck_widget {
                 snapshot.push_rounded_clip(&cache.bar_rounded);
                 for (i, seg) in cache.bar_segs.iter().enumerate() {
                     let (br, bg, bb) = if audio_enabled {
-                        heat_color(
-                            audio_bands[seg.audio_band_idx],
-                            (audio_bright * sec_mul).max(0.05),
-                        )
+                        heat_color(audio_bands[seg.audio_band_idx], audio_bright * sec_mul)
                     } else {
                         bar_colors[i]
                     };
@@ -1100,7 +1104,7 @@ mod deck_widget {
 
             if logo_enabled && (sec_mul > 0.005 || audio_enabled) {
                 let (lr, lg, lb) = if audio_enabled {
-                    heat_color(audio_bands[0], (audio_bright * sec_mul).max(0.05))
+                    heat_color(audio_bands[0], audio_bright * sec_mul)
                 } else {
                     logo_color
                 };
@@ -1244,6 +1248,10 @@ fn install_unix_signal_handler<F: FnMut() -> glib::ControlFlow + 'static>(
 }
 
 pub fn run_gui() -> glib::ExitCode {
+    run_gui_with_backend(None)
+}
+
+pub fn run_gui_with_backend(backend_override: Option<String>) -> glib::ExitCode {
     // Silence missing AT-SPI accessibility bus criticals and skip unused bridge overhead
     // unless the user explicitly requested accessibility support via GTK_A11Y/NO_AT_BRIDGE.
     if std::env::var_os("GTK_A11Y").is_none() {
@@ -1251,6 +1259,14 @@ pub fn run_gui() -> glib::ExitCode {
     }
     if std::env::var_os("NO_AT_BRIDGE").is_none() {
         std::env::set_var("NO_AT_BRIDGE", "1");
+    }
+    // Avoid GTK >= 4.16 Vulkan ICD probing waking sleeping dGPUs on hybrid laptops
+    // unless the user opts in via GSK_RENDERER or RRGB_ALLOW_VULKAN=1.
+    // Note: GTK 4.18+ renamed the new GL renderer (`ngl`) to `gl`.
+    if std::env::var_os("GSK_RENDERER").is_none()
+        && std::env::var_os("RRGB_ALLOW_VULKAN").as_deref() != Some(std::ffi::OsStr::new("1"))
+    {
+        std::env::set_var("GSK_RENDERER", "gl");
     }
 
     let app = Application::builder()
@@ -1305,20 +1321,24 @@ pub fn run_gui() -> glib::ExitCode {
         });
     });
 
-    app.connect_activate(|app| {
+    let backend_for_activate = backend_override;
+    app.connect_activate(move |app| {
         if let Some(win) = app.active_window() {
             win.present();
             return;
         }
-        build_ui(app);
+        build_ui(app, backend_for_activate.clone());
     });
     app.run_with_args(&["rrgb"])
 }
 
-fn build_ui(app: &Application) {
+fn build_ui(app: &Application, backend_override: Option<String>) {
     let config_path = default_config_path();
     let profiles_path = default_profiles_path();
-    let initial_settings = settings::load(&config_path);
+    let mut initial_settings = settings::load(&config_path);
+    if backend_override.is_some() {
+        initial_settings.backend = backend_override;
+    }
     let app_data = load_app_data(&profiles_path);
     let initial_lang = Language::parse_code(&app_data.language);
 
@@ -1956,8 +1976,13 @@ fn build_ui(app: &Application) {
             if stream_wanted && stream_source.borrow().is_none() {
                 let st_s = state.clone();
                 let slot = stream_source.clone();
+                let tick_count = Cell::new(0u32);
                 let id = glib::timeout_add_local(Duration::from_millis(42), move || {
-                    if STREAM_NEEDED_STATE.load(Ordering::Relaxed) == 2 || ipc::is_daemon_active() {
+                    let t = tick_count.get().wrapping_add(1);
+                    tick_count.set(t);
+                    if STREAM_NEEDED_STATE.load(Ordering::Relaxed) == 2
+                        || (t.is_multiple_of(48) && ipc::is_daemon_active())
+                    {
                         *slot.borrow_mut() = None;
                         return glib::ControlFlow::Break;
                     }
@@ -2036,52 +2061,73 @@ fn build_ui(app: &Application) {
         })
     };
 
-    // Initial one-shot device scan
+    // Asynchronous device scan (never blocks GTK main thread on slow TCP/HID probes)
     let device_rows: Rc<RefCell<Vec<ActionRow>>> = Rc::new(RefCell::new(Vec::new()));
     let refresh_devices = {
         let state = state.clone();
         let devices_group = devices_group.clone();
         let device_rows = device_rows.clone();
         let device_badge = device_badge.clone();
+        let scan_gen = Rc::new(Cell::new(0u64));
         Rc::new(move || {
-            for r in device_rows.borrow().iter() {
-                devices_group.remove(r);
-            }
-            device_rows.borrow_mut().clear();
-
+            let my_gen = scan_gen.get().wrapping_add(1);
+            scan_gen.set(my_gen);
             let (s_copy, lang) = {
                 let st = state.lock().unwrap_or_else(|e| e.into_inner());
                 (st.settings.clone(), st.language)
             };
-            let tr = i18n(lang);
-            let devs = discover_all(&s_copy);
-
-            if devs.is_empty() {
-                device_badge.set_label(tr.no_devices_short);
-                let row = ActionRow::builder()
-                    .title(tr.devices_none)
-                    .use_markup(false)
-                    .build();
-                devices_group.add(&row);
-                device_rows.borrow_mut().push(row);
-            } else {
-                device_badge.set_label(&format!("{} {}", devs.len(), tr.connected_suffix));
-                for d in devs {
-                    let perm = if d.writable { "rw" } else { "locked" };
-                    let row = ActionRow::builder()
-                        .title(d.name)
-                        .subtitle(format!(
-                            "{} · {} · {}",
-                            d.capabilities.summary(),
-                            perm,
-                            d.path.display()
-                        ))
-                        .use_markup(false)
-                        .build();
-                    devices_group.add(&row);
-                    device_rows.borrow_mut().push(row);
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::Builder::new()
+                .name("rrgb-scan".to_string())
+                .spawn(move || {
+                    let _ = tx.send(discover_all(&s_copy));
+                })
+                .ok();
+            let grp = devices_group.clone();
+            let rows = device_rows.clone();
+            let badge = device_badge.clone();
+            let gen_ref = scan_gen.clone();
+            glib::timeout_add_local(Duration::from_millis(35), move || match rx.try_recv() {
+                Ok(devs) => {
+                    if gen_ref.get() != my_gen {
+                        return glib::ControlFlow::Break;
+                    }
+                    for r in rows.borrow().iter() {
+                        grp.remove(r);
+                    }
+                    rows.borrow_mut().clear();
+                    let tr = i18n(lang);
+                    if devs.is_empty() {
+                        badge.set_label(tr.no_devices_short);
+                        let row = ActionRow::builder()
+                            .title(tr.devices_none)
+                            .use_markup(false)
+                            .build();
+                        grp.add(&row);
+                        rows.borrow_mut().push(row);
+                    } else {
+                        badge.set_label(&format!("{} {}", devs.len(), tr.connected_suffix));
+                        for d in devs {
+                            let perm = if d.writable { "rw" } else { "locked" };
+                            let row = ActionRow::builder()
+                                .title(d.name)
+                                .subtitle(format!(
+                                    "{} · {} · {}",
+                                    d.capabilities.summary(),
+                                    perm,
+                                    d.path.display()
+                                ))
+                                .use_markup(false)
+                                .build();
+                            grp.add(&row);
+                            rows.borrow_mut().push(row);
+                        }
+                    }
+                    glib::ControlFlow::Break
                 }
-            }
+                Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
+            });
         })
     };
     (refresh_devices)();

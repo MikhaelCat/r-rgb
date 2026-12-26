@@ -2,6 +2,30 @@
 
 All notable changes to `rrgb` are documented in this file.
 
+## [2.2.0] - 2026-12-27
+
+### Added
+- Unix domain socket IPC (`$XDG_RUNTIME_DIR/rrgb-daemon.sock`) coordinating CLI, GUI, and `rrgb-daemon` with `PING`, `APPLY`, `APPLY_FORCE`, `APPLY_TRANSIENT`, `RESCAN`, `GET_STATUS`, and FD-bound `HOLD_PAUSE`.
+- Event-driven `inotify` + `NETLINK_KOBJECT_UEVENT` hotplug daemon (`poll(-1)`, 0% CPU idle) with filtered evdev illumination hotkey syncing.
+- Independent `0–100%` keyboard (`--kbd`) and lightbar/logo (`--bar`) brightness controls, `--balance`, `--reset-zones`, inline `#rrggbb` color entry, `0%` master brightness off state, and dedicated Lighting Zones toggles in the System tab.
+- Optional headless build via Cargo features (`--no-default-features` strips GTK4/Libadwaita completely for minimal CLI/daemon deployments).
+- Desktop entry, AppStream metadata, icon SVG, `uninstall.sh`, prebuilt-aware `install.sh` (with `--user`), multi-arch (`x86_64` + `aarch64`) release packaging with `SHA256SUMS.txt`, and structured GitHub issue templates.
+
+### Fixed
+- Eliminated keyboard flickering when toggling or adjusting secondary lightbar/logo zones via scoped dirty-diffing (`kbd_effective_eq` / `kbd_state_hash`) and runtime state fingerprinting.
+- Fixed evdev unplug `100%` CPU `poll()` spin loop in `HotkeyWatcher::drain_ready_pollfds` by closing `POLLERR | POLLHUP | POLLNVAL` / `ENODEV` descriptors.
+- Fixed missing ANSI backslash key (`0x31`) in layout coverage and deduplicated secondary zone coordinates into `layout::ALC_ZONE_COORDS`.
+- Fixed wave geometry clobbering (`apply_user_wave`) so vertical presets like `matrix` keep their intended default flow while respecting explicit directions and non-wave accent slots.
+- Fixed `HOLD_PAUSE` clearing across unrelated IPC clients, cross-UID device lock ordering, double-dimming and per-key/cache/reset defects across multiple HID backends, coarse sysfs `max_brightness <= 10` rounding to `0`, and RGB565 rounding.
+- Fixed GUI `0%` Audio FFT preview clamp, synchronous device scan stalls, GTK >= 4.16 Vulkan hybrid-GPU wakeups (`GSK_RENDERER=gl` default), AT-SPI stderr noise (`GTK_A11Y=none`, `NO_AT_BRIDGE=1`), `cli.backend` forwarding, and custom color switching from multi-color presets.
+- Updated `packaging/50-rrgb.rules` for multicolor sysfs (`multi_intensity`), secondary zone LEDs, and USB autosuspend prevention without granting blanket keyboard `event*` access.
+- Fixed `release.yml` and `PKGBUILD` to match the updated repository `LICENSE` (and added a narrow Personal End-User Use grant in `LICENSE` §1b for official releases and local builds while keeping No-Fork/No-Redistribution/No-AI-ML intact).
+
+### Performance
+- Retained GTK4 `Snapshot` / `gsk::RenderNode` rendering reduced animated GUI CPU usage from ~95% down to ~1.75% (0.00% idle, ~13.5 MiB private heap on headless Broadway).
+- Throttled offline daemon probes and removed redundant event wakeups from pointers/unrelated input devices.
+- Release binary is ~2.0 MB stripped (`lto = "thin"`, `codegen-units = 1`).
+
 ## [2.1.2] - 2026-12-24
 
 ### Fixed

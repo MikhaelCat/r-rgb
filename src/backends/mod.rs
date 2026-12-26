@@ -543,14 +543,45 @@ pub fn is_daemon_active() -> bool {
 fn acquire_device_lock() -> Option<File> {
     use std::os::unix::fs::OpenOptionsExt;
 
-    // Prefer private per-user runtime dir; avoid symlink races with O_NOFOLLOW + O_CLOEXEC.
-    let candidates: [Option<PathBuf>; 2] = [
-        std::env::var("XDG_RUNTIME_DIR")
-            .ok()
-            .filter(|d| !d.is_empty())
-            .map(|dir| PathBuf::from(dir).join("rrgb.lock")),
-        Some(PathBuf::from("/run/lock/rrgb.lock")),
-    ];
+    // Use a shared read-locked flock path when root has created /run/lock/rrgb.lock so
+    // root resume restore and the unprivileged user daemon exclude each other safely
+    // without creating world-writable lock files.
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    let is_root = unsafe { libc::geteuid() } == 0;
+    let shared_path = PathBuf::from("/run/lock/rrgb.lock");
+    if is_root {
+        if let Ok(file) = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o644)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&shared_path)
+        {
+            // SAFETY: `file` owns a valid open descriptor for the duration of the flock call.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                return Some(file);
+            }
+        }
+    } else if shared_path.exists() {
+        if let Ok(file) = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&shared_path)
+        {
+            // SAFETY: `file` owns a valid open descriptor; flock(LOCK_EX) works on O_RDONLY on Linux.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                return Some(file);
+            }
+        }
+    }
+
+    // Fallback: private per-user runtime dir lock with O_NOFOLLOW + O_CLOEXEC.
+    let candidates: [Option<PathBuf>; 1] = [std::env::var("XDG_RUNTIME_DIR")
+        .ok()
+        .filter(|d| !d.is_empty())
+        .map(|dir| PathBuf::from(dir).join("rrgb.lock"))];
 
     for path in candidates.into_iter().flatten() {
         if let Ok(file) = OpenOptions::new()

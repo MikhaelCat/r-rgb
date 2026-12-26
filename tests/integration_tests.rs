@@ -797,7 +797,7 @@ fn test_ipc_loopback_commands_and_hold_pause_auto_release() {
                 if pollfds.len() > c_start {
                     server.process_clients(&pollfds[c_start..], |cmd| {
                         recv_srv.lock().unwrap().push(cmd);
-                        Ok(())
+                        Ok(None)
                     });
                 }
             }
@@ -837,8 +837,9 @@ fn test_ipc_loopback_commands_and_hold_pause_auto_release() {
     }
     assert!(!paused_flag.load(Ordering::SeqCst));
 
-    // APPLY also clears any active HOLD_PAUSE immediately
-    let _guard2 = ipc::hold_pause_at(&sock_path).unwrap();
+    // APPLY from another client must NOT clear an unrelated active HOLD_PAUSE;
+    // dropping the owning PauseGuard immediately unpauses the daemon.
+    let guard2 = ipc::hold_pause_at(&sock_path).unwrap();
     for _ in 0..30 {
         if paused_flag.load(Ordering::SeqCst) {
             break;
@@ -847,6 +848,9 @@ fn test_ipc_loopback_commands_and_hold_pause_auto_release() {
     }
     assert!(paused_flag.load(Ordering::SeqCst));
     ipc::notify_apply_at(&sock_path).unwrap();
+    thread::sleep(Duration::from_millis(30));
+    assert!(paused_flag.load(Ordering::SeqCst));
+    drop(guard2);
     for _ in 0..40 {
         if !paused_flag.load(Ordering::SeqCst) {
             break;
@@ -854,7 +858,6 @@ fn test_ipc_loopback_commands_and_hold_pause_auto_release() {
         thread::sleep(Duration::from_millis(10));
     }
     assert!(!paused_flag.load(Ordering::SeqCst));
-    drop(_guard2);
 
     stop.store(true, Ordering::Relaxed);
     handle.join().unwrap();
@@ -1102,4 +1105,137 @@ fn test_cli_brightness_zone_calibration_and_independent_streaming() {
     assert!((saved3.bar_brightness - 1.0).abs() < 0.005);
 
     let _ = std::fs::remove_dir_all(&cfg_dir);
+}
+
+#[test]
+fn test_hotkey_watcher_drops_hungup_fd_without_spin() {
+    use r_rgb::hotkeys::HotkeyWatcher;
+    use std::fs::File;
+    use std::os::unix::io::FromRawFd;
+
+    let mut fds = [0 as libc::c_int; 2];
+    assert_eq!(
+        unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) },
+        0
+    );
+    let read_file = unsafe { File::from_raw_fd(fds[0]) };
+    // Close write end immediately to trigger POLLHUP on read end
+    unsafe { libc::close(fds[1]) };
+
+    let mut watcher = HotkeyWatcher::from_files(vec![read_file]);
+    assert_eq!(watcher.device_count(), 1);
+
+    let mut pfds = Vec::new();
+    watcher.append_pollfds(&mut pfds);
+    assert_eq!(pfds.len(), 1);
+    let ready = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as _, 50) };
+    assert!(ready >= 1);
+
+    let _ = watcher.drain_ready_pollfds(&pfds);
+    assert_eq!(watcher.device_count(), 0);
+}
+
+#[test]
+fn test_matrix_default_wave_stays_vertical_and_settings_normalize_colors() {
+    use r_rgb::build_scene;
+    use r_rgb::settings::Settings;
+
+    let mut s = Settings {
+        enabled: true,
+        effect: "matrix".to_string(),
+        color: "cyan".to_string(),
+        fps: 120,
+        ..Default::default()
+    };
+    s.sanitize();
+    assert_eq!(s.color, "#00ffff");
+    assert_eq!(s.fps, 24);
+
+    let scene = build_scene(&s);
+    let eff = scene.effects.get(&0).expect("matrix effect slot 0");
+    let wave = eff.wave.expect("matrix wave");
+    assert!(
+        !wave.along_x && wave.along_y,
+        "matrix default must flow vertically"
+    );
+}
+
+#[test]
+fn test_udev_rules_cover_multicolor_sysfs_and_protect_input_events() {
+    let rules = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging/50-rrgb.rules"),
+    )
+    .expect("read packaging/50-rrgb.rules");
+    assert!(rules.contains("multi_intensity"));
+    assert!(rules.contains("power/control"));
+    assert!(rules.contains("*lightbar*"));
+    assert!(!rules.contains("SUBSYSTEM==\"input\""));
+}
+
+#[test]
+fn test_ipc_hold_pause_isolated_per_client() {
+    use r_rgb::ipc::{self, IpcCommand, IpcServer};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    let tmp = std::env::temp_dir().join(format!("rrgb_ipc_iso_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let sock_path = tmp.join("rrgb-daemon.sock");
+    let mut server = IpcServer::bind(sock_path.clone()).unwrap();
+
+    let sock_srv = sock_path.clone();
+    let done = Arc::new(Mutex::new(false));
+    let done_bg = done.clone();
+    let handle = std::thread::spawn(move || {
+        let mut guard = Some(ipc::hold_pause_at(&sock_srv).unwrap());
+        std::thread::sleep(Duration::from_millis(60));
+        // Unrelated client sends APPLY — must NOT clear guard's HOLD_PAUSE!
+        ipc::notify_apply_at(&sock_srv).unwrap();
+        std::thread::sleep(Duration::from_millis(40));
+        *done_bg.lock().unwrap() = true;
+        drop(guard.take());
+    });
+
+    let mut paused_after_apply = false;
+    let mut saw_apply = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut pollfds = Vec::new();
+    while std::time::Instant::now() < deadline {
+        pollfds.clear();
+        pollfds.push(libc::pollfd {
+            fd: server.listener_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        let c_start = pollfds.len();
+        server.append_client_pollfds(&mut pollfds);
+        let ready = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as _, 20) };
+        if ready > 0 {
+            if (pollfds[0].revents & libc::POLLIN) != 0 {
+                server.accept_pending();
+            }
+            if pollfds.len() > c_start {
+                server.process_clients(&pollfds[c_start..], |cmd| {
+                    if matches!(cmd, IpcCommand::Apply) {
+                        saw_apply = true;
+                    }
+                    Ok(None)
+                });
+            }
+        }
+        if saw_apply && !*done.lock().unwrap() {
+            paused_after_apply = server.is_paused();
+        }
+        if *done.lock().unwrap() && !server.is_paused() {
+            break;
+        }
+    }
+    handle.join().unwrap();
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert!(saw_apply, "expected APPLY from second client");
+    assert!(
+        paused_after_apply,
+        "APPLY from client B must not clear client A's HOLD_PAUSE"
+    );
 }

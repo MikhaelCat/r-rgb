@@ -25,10 +25,18 @@ fn test_all_50_effects_populate_alc_zones_and_render_frames() {
             ..Default::default()
         };
         let scene = build_scene(&s);
-        for zid in 0..6u8 {
+        // Verify ANSI backslash key (`0x31`) and all 6 secondary zone keys (`alc_keys`).
+        assert!(
+            scene.keys.contains_key(&0x31),
+            "Effect '{}' is missing ANSI key 0x31",
+            eff.id
+        );
+        for zid in 0..6usize {
             assert!(
-                scene.keys.contains_key(&zid),
-                "Effect '{}' is missing ALC lightbar zone {}",
+                scene.alc_keys[zid].mode == r_rgb::protocol::MODE_EFFECT
+                    || scene.alc_keys[zid].mode == r_rgb::protocol::MODE_STATIC
+                    || scene.alc_keys[zid].mode == r_rgb::protocol::MODE_REACTIVE,
+                "Effect '{}' has invalid ALC zone {} mode",
                 eff.id,
                 zid
             );
@@ -37,8 +45,8 @@ fn test_all_50_effects_populate_alc_zones_and_render_frames() {
         let sim = Simulator::new(scene);
         let frame = sim.render_frame(0.5);
         assert!(
-            !frame.keys.is_empty(),
-            "Effect '{}' rendered empty frame",
+            frame.keys.contains_key(&0x31),
+            "Effect '{}' rendered frame missing ANSI key 0x31",
             eff.id
         );
         let preview = sim.render_ansi_preview(0.5);

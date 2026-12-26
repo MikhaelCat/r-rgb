@@ -8,6 +8,10 @@ Type=simple
 ExecStart=/bin/sh -c 'if [ -x %h/.local/bin/rrgb ]; then exec %h/.local/bin/rrgb daemon; elif command -v rrgb >/dev/null 2>&1; then exec rrgb daemon; elif [ -x /usr/local/bin/rrgb ]; then exec /usr/local/bin/rrgb daemon; elif [ -x /usr/bin/rrgb ]; then exec /usr/bin/rrgb daemon; fi'
 Restart=on-failure
 RestartSec=2
+NoNewPrivileges=yes
+ProtectKernelModules=yes
+LockPersonality=yes
+PrivateTmp=yes
 
 [Install]
 WantedBy=graphical-session.target default.target

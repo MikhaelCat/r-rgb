@@ -1,9 +1,7 @@
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::{generate, Shell};
 use std::fs;
-use std::io::{Read, Write};
 use std::os::unix::io::RawFd;
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -187,11 +185,11 @@ enum Commands {
         #[arg(allow_hyphen_values = true)]
         value: Option<String>,
 
-        /// Keyboard zone brightness scale (0-100, compensates Fn+F8 offset)
+        /// Keyboard zone brightness scale (0-100)
         #[arg(long)]
         kbd: Option<f32>,
 
-        /// Lightbar & logo zone brightness scale (0-100, compensates Fn+F8 offset)
+        /// Lightbar & logo zone brightness scale (0-100)
         #[arg(long)]
         bar: Option<f32>,
 
@@ -423,174 +421,6 @@ fn apply_settings_via_daemon_or_direct(
     Ok(())
 }
 
-fn push_dbus_str(out: &mut Vec<u8>, s: &str) {
-    let b = s.as_bytes();
-    out.extend_from_slice(&(b.len() as u32).to_le_bytes());
-    out.extend_from_slice(b);
-    out.push(0);
-}
-
-fn pad_to_8(buf: &mut Vec<u8>) {
-    while !buf.len().is_multiple_of(8) {
-        buf.push(0);
-    }
-}
-
-fn build_dbus_call(serial: u32, member: &str, body_str: Option<&str>) -> Vec<u8> {
-    let mut body = Vec::new();
-    if let Some(arg) = body_str {
-        push_dbus_str(&mut body, arg);
-    }
-
-    let mut fields = Vec::new();
-    // 1: PATH ("/org/freedesktop/DBus")
-    fields.extend_from_slice(&[1, 1, b'o', 0]);
-    push_dbus_str(&mut fields, "/org/freedesktop/DBus");
-    // 2: INTERFACE ("org.freedesktop.DBus")
-    pad_to_8(&mut fields);
-    fields.extend_from_slice(&[2, 1, b's', 0]);
-    push_dbus_str(&mut fields, "org.freedesktop.DBus");
-    // 3: MEMBER
-    pad_to_8(&mut fields);
-    fields.extend_from_slice(&[3, 1, b's', 0]);
-    push_dbus_str(&mut fields, member);
-    // 6: DESTINATION ("org.freedesktop.DBus")
-    pad_to_8(&mut fields);
-    fields.extend_from_slice(&[6, 1, b's', 0]);
-    push_dbus_str(&mut fields, "org.freedesktop.DBus");
-    // 8: SIGNATURE ("s") if body present
-    if body_str.is_some() {
-        pad_to_8(&mut fields);
-        fields.extend_from_slice(&[8, 1, b'g', 0, 1, b's', 0]);
-    }
-
-    let mut msg = Vec::with_capacity(16 + fields.len() + body.len() + 8);
-    msg.extend_from_slice(&[b'l', 1, 0, 1]);
-    msg.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    msg.extend_from_slice(&serial.to_le_bytes());
-    msg.extend_from_slice(&(fields.len() as u32).to_le_bytes());
-    msg.extend_from_slice(&fields);
-    pad_to_8(&mut msg);
-    msg.extend_from_slice(&body);
-    msg
-}
-
-fn read_dbus_u32(bytes: &[u8], off: usize, le: bool) -> Option<u32> {
-    let slice: [u8; 4] = bytes.get(off..off + 4)?.try_into().ok()?;
-    Some(if le {
-        u32::from_le_bytes(slice)
-    } else {
-        u32::from_be_bytes(slice)
-    })
-}
-
-fn probe_dbus_name_has_owner(service: &str) -> Option<bool> {
-    let mut stream = UnixStream::connect("/run/dbus/system_bus_socket").ok()?;
-    let timeout = Some(Duration::from_millis(300));
-    let _ = stream.set_read_timeout(timeout);
-    let _ = stream.set_write_timeout(timeout);
-
-    // SAFETY: `geteuid` has no preconditions and cannot fail.
-    let uid_str = unsafe { libc::geteuid() }.to_string();
-    let mut uid_hex = String::with_capacity(uid_str.len() * 2);
-    for b in uid_str.bytes() {
-        use std::fmt::Write;
-        let _ = write!(uid_hex, "{:02x}", b);
-    }
-    let auth = format!("\0AUTH EXTERNAL {}\r\n", uid_hex);
-    stream.write_all(auth.as_bytes()).ok()?;
-
-    let mut line = Vec::with_capacity(64);
-    let mut ch = [0u8; 1];
-    while line.len() < 256 {
-        stream.read_exact(&mut ch).ok()?;
-        line.push(ch[0]);
-        if line.ends_with(b"\r\n") {
-            break;
-        }
-    }
-    if !line.starts_with(b"OK ") {
-        return None;
-    }
-    stream.write_all(b"BEGIN\r\n").ok()?;
-
-    let hello = build_dbus_call(1, "Hello", None);
-    let query = build_dbus_call(2, "NameHasOwner", Some(service));
-    stream.write_all(&hello).ok()?;
-    stream.write_all(&query).ok()?;
-
-    for _ in 0..8 {
-        let mut hdr = [0u8; 16];
-        stream.read_exact(&mut hdr).ok()?;
-        let le = match hdr[0] {
-            b'l' => true,
-            b'B' => false,
-            _ => return None,
-        };
-        let msg_type = hdr[1];
-        let body_len = read_dbus_u32(&hdr, 4, le)? as usize;
-        let fields_len = read_dbus_u32(&hdr, 12, le)? as usize;
-        if fields_len > 65536 || body_len > 65536 {
-            return None;
-        }
-        let padded_fields = (fields_len + 7) & !7;
-        let mut rest = vec![0u8; padded_fields + body_len];
-        stream.read_exact(&mut rest).ok()?;
-
-        // Check header fields for REPLY_SERIAL (code 5, sig "u")
-        let mut pos = 0usize;
-        let mut reply_serial = None;
-        while pos + 4 <= fields_len {
-            pos = (pos + 7) & !7;
-            if pos + 4 > fields_len {
-                break;
-            }
-            let code = rest[pos];
-            let sig_len = rest[pos + 1] as usize;
-            let sig_start = pos + 2;
-            let sig_end = sig_start + sig_len;
-            if sig_end >= fields_len {
-                break;
-            }
-            let val_pos = sig_end + 1;
-            if code == 5 && sig_len == 1 && rest[sig_start] == b'u' {
-                let aligned = (val_pos + 3) & !3;
-                if aligned + 4 <= fields_len {
-                    reply_serial = read_dbus_u32(&rest, aligned, le);
-                }
-                break;
-            }
-            // Skip common header field types ("o", "s", "g", "u")
-            pos = match &rest[sig_start..sig_end] {
-                b"u" => ((val_pos + 3) & !3) + 4,
-                b"o" | b"s" => {
-                    let aligned = (val_pos + 3) & !3;
-                    match read_dbus_u32(&rest, aligned, le) {
-                        Some(slen) => aligned + 4 + slen as usize + 1,
-                        None => break,
-                    }
-                }
-                b"g" => {
-                    if val_pos < fields_len {
-                        val_pos + 1 + rest[val_pos] as usize + 1
-                    } else {
-                        break;
-                    }
-                }
-                _ => break,
-            };
-        }
-
-        if reply_serial == Some(2) {
-            if msg_type == 2 && body_len >= 4 {
-                return read_dbus_u32(&rest, padded_fields, le).map(|v| v != 0);
-            }
-            return Some(false);
-        }
-    }
-    None
-}
-
 fn has_executable(name: &str) -> bool {
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
@@ -705,31 +535,31 @@ fn run_check(settings: &Settings) {
         println!("  [{}] {}", if ok { "+" } else { "-" }, tool);
     }
 
-    println!("\n=== Hardware Brightness Sync (EC / D-Bus, read-only) ===");
-    let msi_ec_sysfs = Path::new("/sys/devices/platform/msi-ec").exists();
-    println!(
-        "  [{}] /sys/devices/platform/msi-ec: {}",
-        if msi_ec_sysfs { "+" } else { "-" },
-        if msi_ec_sysfs {
-            "present"
-        } else {
-            "not loaded"
+    println!("\n=== Hardware Brightness Hotkey Permissions (evdev, read-only) ===");
+    let mut ev_total = 0usize;
+    let mut ev_denied = 0usize;
+    if let Ok(entries) = std::fs::read_dir("/dev/input") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("event") {
+                ev_total += 1;
+                if let Err(e) = std::fs::OpenOptions::new().read(true).open(entry.path()) {
+                    if e.kind() == std::io::ErrorKind::PermissionDenied {
+                        ev_denied += 1;
+                    }
+                }
+            }
         }
-    );
-    match probe_dbus_name_has_owner("BeardOverflow.msi_ec") {
-        Some(true) => println!("  [+] D-Bus BeardOverflow.msi_ec: available"),
-        Some(false) => println!("  [-] D-Bus BeardOverflow.msi_ec: not available"),
-        None => println!("  [-] D-Bus BeardOverflow.msi_ec: system bus unreachable"),
     }
-    let acpi_profile_path = Path::new("/sys/firmware/acpi/platform_profile");
-    if acpi_profile_path.exists() {
-        let cur = std::fs::read_to_string(acpi_profile_path)
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        println!("  [+] ACPI platform_profile: {}", cur);
+    if ev_total > 0 && ev_denied == ev_total {
+        println!("  [-] /dev/input/event*: permission denied (add user to 'input' group for hotkey sync)");
+        println!("      sudo usermod -aG input \"$USER\"");
     } else {
-        println!("  [-] ACPI platform_profile: not exposed (Super Battery EC toggle unavailable)");
+        println!(
+            "  [+] /dev/input/event*: {}/{} readable",
+            ev_total.saturating_sub(ev_denied),
+            ev_total
+        );
     }
 
     if devs.iter().any(|d| !d.writable) {
@@ -747,15 +577,11 @@ fn run_check(settings: &Settings) {
         println!("\nMulti-Zone Sync Tip:");
         println!("  - Animated effects keep secondary lightbar/logo zones synced when running");
         println!("    either 'rrgb daemon' or 'rrgb gui'.");
-        println!("  - If hardware Fn+F8 brightness steps are locked out of phase between");
-        println!("    keyboard and lightbar/logo (e.g. 100% vs ~15%, or 80% vs 0%), a");
-        println!("    constant 5-step EC phase offset cannot align via normal Fn+F8 taps:");
-        println!("      * Hardware EC resync: full EC reset (power off, unplug AC, hold power");
-        println!("        button 25-30s) or Super Battery toggle when msi-ec is available.");
-        println!("      * Instant software match in rrgb (no reboot):");
-        println!("          - At current 100% / ~15%: 'rrgb brightness --kbd 15'");
-        println!("          - Tap Fn+F8 to ~50% kbd / 100% bar, then 'rrgb brightness --bar 50'");
-        println!("        (or use the 100:15 / 50:100 sync presets in 'rrgb gui').");
+        println!("  - If hardware brightness hotkeys drift out of phase between keyboard and");
+        println!("    lightbar/logo, adjust per-zone software scaling directly in rrgb:");
+        println!("      * Match keys down: 'rrgb brightness --kbd 15'");
+        println!("      * Match strip down: 'rrgb brightness --bar 50'");
+        println!("    (or use the 100:15 / 50:100 / 1:1 presets in 'rrgb gui').");
     }
 }
 
@@ -967,6 +793,72 @@ impl Drop for InotifyWatcher {
     }
 }
 
+struct UeventWatcher {
+    fd: libc::c_int,
+}
+
+impl UeventWatcher {
+    /// Open a non-blocking `NETLINK_KOBJECT_UEVENT` listener to react to USB/HID/input hotplug.
+    fn open() -> Option<Self> {
+        // SAFETY: standard Linux netlink socket creation with SOCK_NONBLOCK | SOCK_CLOEXEC.
+        let fd = unsafe {
+            libc::socket(
+                libc::AF_NETLINK,
+                libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                libc::NETLINK_KOBJECT_UEVENT,
+            )
+        };
+        if fd < 0 {
+            return None;
+        }
+        let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+        addr.nl_family = libc::AF_NETLINK as _;
+        addr.nl_groups = 1; // kernel uevent multicast group
+                            // SAFETY: `fd` and `addr` are valid initialized netlink structures.
+        let rc = unsafe {
+            libc::bind(
+                fd,
+                &addr as *const libc::sockaddr_nl as *const libc::sockaddr,
+                std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            unsafe { libc::close(fd) };
+            return None;
+        }
+        Some(Self { fd })
+    }
+
+    fn drain_relevant(&self) -> bool {
+        let mut buf = [0u8; 4096];
+        let mut relevant = false;
+        loop {
+            // SAFETY: `self.fd` is a valid non-blocking netlink socket and `buf` is writable.
+            let n = unsafe { libc::recv(self.fd, buf.as_mut_ptr() as *mut _, buf.len(), 0) };
+            if n <= 0 {
+                break;
+            }
+            let slice = &buf[..n as usize];
+            let has_action = slice.starts_with(b"add@") || slice.starts_with(b"remove@");
+            if has_action
+                && (slice.windows(16).any(|w| w == b"SUBSYSTEM=hidraw")
+                    || slice.windows(15).any(|w| w == b"SUBSYSTEM=input")
+                    || slice.windows(14).any(|w| w == b"SUBSYSTEM=leds"))
+            {
+                relevant = true;
+            }
+        }
+        relevant
+    }
+}
+
+impl Drop for UeventWatcher {
+    fn drop(&mut self) {
+        // SAFETY: `self.fd` is a valid open socket descriptor.
+        unsafe { libc::close(self.fd) };
+    }
+}
+
 fn has_non_alc_streaming_backend(mgr: &BackendManager) -> bool {
     mgr.devices().iter().any(|d| {
         d.backend != BackendKind::SteelSeriesAlc
@@ -1106,6 +998,8 @@ fn run_daemon(
     let inotify = InotifyWatcher::watch_config_dir(&config_dir)?;
     let mut ipc_server = IpcServer::bind_default()?;
     let mut hotkeys = HotkeyWatcher::open_all();
+    let uevent = UeventWatcher::open();
+    let mut hotplug_deadline: Option<Instant> = None;
     let sig_pipe = SignalPipe::new()?;
 
     DAEMON_RUNNING.store(true, Ordering::SeqCst);
@@ -1159,7 +1053,7 @@ fn run_daemon(
             hw.stream_tick(start.elapsed().as_secs_f32(), effective, frame_interval);
         }
 
-        let timeout_ms: i32 = if hw.manager.is_some() {
+        let mut timeout_ms: i32 = if hw.manager.is_some() {
             if !hw.needs_stream || paused {
                 -1 // 0% CPU, 0 wakeups!
             } else {
@@ -1174,6 +1068,17 @@ fn run_daemon(
                 .as_millis()
                 .clamp(100, 15000) as i32
         };
+        if let Some(deadline) = hotplug_deadline {
+            let hp_ms = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .clamp(1, 1000) as i32;
+            timeout_ms = if timeout_ms < 0 {
+                hp_ms
+            } else {
+                timeout_ms.min(hp_ms)
+            };
+        }
 
         pollfds.clear();
         pollfds.push(libc::pollfd {
@@ -1191,6 +1096,15 @@ fn run_daemon(
             events: libc::POLLIN,
             revents: 0,
         });
+        let uevent_idx = uevent.as_ref().map(|u| {
+            let idx = pollfds.len();
+            pollfds.push(libc::pollfd {
+                fd: u.fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            idx
+        });
         let clients_start = pollfds.len();
         ipc_server.append_client_pollfds(&mut pollfds);
         let clients_end = pollfds.len();
@@ -1206,8 +1120,23 @@ fn run_daemon(
             }
             return Err(Box::new(err));
         }
+
+        if let Some(deadline) = hotplug_deadline {
+            if Instant::now() >= deadline {
+                hotplug_deadline = None;
+                hotkeys.rescan();
+                let effective = transient_override.as_ref().unwrap_or(&current).clone();
+                let _ = hw.sync_hardware(&effective, true);
+            }
+        }
         if ready == 0 {
             continue;
+        }
+
+        if let (Some(u), Some(idx)) = (&uevent, uevent_idx) {
+            if (pollfds[idx].revents & libc::POLLIN) != 0 && u.drain_relevant() {
+                hotplug_deadline = Some(Instant::now() + Duration::from_millis(300));
+            }
         }
 
         if (pollfds[0].revents & libc::POLLIN) != 0 {
@@ -1226,8 +1155,8 @@ fn run_daemon(
 
         if clients_end > clients_start {
             ipc_server.process_clients(&pollfds[clients_start..clients_end], |cmd| match cmd {
-                IpcCommand::Ping => Ok(()),
-                IpcCommand::HoldPause => Ok(()),
+                IpcCommand::Ping => Ok(None),
+                IpcCommand::HoldPause => Ok(None),
                 IpcCommand::Apply => {
                     transient_override = None;
                     reload_from_disk = false;
@@ -1235,7 +1164,7 @@ fn run_daemon(
                     if backend_filter.is_some() {
                         current.backend = backend_filter.clone();
                     }
-                    hw.sync_hardware(&current, false)
+                    hw.sync_hardware(&current, false).map(|()| None)
                 }
                 IpcCommand::ApplyForce => {
                     transient_override = None;
@@ -1244,7 +1173,27 @@ fn run_daemon(
                     if backend_filter.is_some() {
                         current.backend = backend_filter.clone();
                     }
-                    hw.sync_hardware(&current, true)
+                    hw.sync_hardware(&current, true).map(|()| None)
+                }
+                IpcCommand::Rescan => {
+                    hotkeys.rescan();
+                    let effective = transient_override.as_ref().unwrap_or(&current).clone();
+                    hw.sync_hardware(&effective, true).map(|()| None)
+                }
+                IpcCommand::GetStatus => {
+                    let dev_count = hw.manager.as_ref().map(|m| m.devices().len()).unwrap_or(0);
+                    let status = serde_json::json!({
+                        "enabled": current.enabled,
+                        "effect": current.effect,
+                        "brightness": current.brightness,
+                        "kbd_brightness": current.kbd_brightness,
+                        "bar_brightness": current.bar_brightness,
+                        "paused": paused,
+                        "streaming": hw.needs_stream && !paused,
+                        "devices": dev_count,
+                        "hotkeys": hotkeys.device_count(),
+                    });
+                    Ok(Some(status.to_string()))
                 }
                 IpcCommand::ApplyTransient(mut transient) => {
                     if backend_filter.is_some() {
@@ -1254,7 +1203,7 @@ fn run_daemon(
                     if res.is_ok() {
                         transient_override = Some(*transient);
                     }
-                    res
+                    res.map(|()| None)
                 }
             });
         }
@@ -1403,8 +1352,19 @@ fn main() {
             seconds,
         }) => run_preview(effect, color, seconds, &current),
         Some(Commands::Gui) => {
-            let exit_code = r_rgb::gui::run_gui();
-            process::exit(i32::from(exit_code));
+            #[cfg(feature = "gui")]
+            {
+                let exit_code = r_rgb::gui::run_gui_with_backend(cli.backend.clone());
+                process::exit(i32::from(exit_code));
+            }
+            #[cfg(not(feature = "gui"))]
+            {
+                let _ = &cli.backend;
+                eprintln!(
+                    "This headless build of rrgb was compiled without the 'gui' feature (GTK4/Libadwaita)."
+                );
+                process::exit(1);
+            }
         }
         Some(Commands::Audio) => {
             if let Err(e) = r_rgb::audio::run_visualizer_cli() {

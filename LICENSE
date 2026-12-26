@@ -10,8 +10,16 @@ writeups, assets, configurations, and other materials contained herein
 applicable intellectual property laws.
 
 No license or right is granted, by implication, estoppel, or otherwise, to use
-the Work except for passive viewing on the official GitHub repository page:
-https://github.com/MikhaelCat/r-rgb
+the Work except for:
+  (a) Passive viewing on the official GitHub repository page:
+      https://github.com/MikhaelCat/r-rgb
+  (b) Personal End-User Use: an individual may download official release
+      binaries published by the copyright holder on that official repository,
+      or compile the unmodified source locally from that official repository,
+      solely for personal, non-commercial execution on hardware that the
+      individual owns or controls. This narrow permission does NOT authorize
+      forking, redistribution, mirroring, public hosting, modification,
+      derivative works, or any AI/ML/TDM use prohibited in Sections 2 and 3.
 
 2. PROHIBITED ACTIONS (WRITTEN PERMISSION REQUIRED)
 Without the prior, express, written permission of the copyright holder, you may
