@@ -286,7 +286,7 @@ pub const EFFECTS: &[EffectInfo] = &[
         uses_color: false,
         uses_highlight: false,
         uses_speed: true,
-        uses_direction: true,
+        uses_direction: false,
     },
     EffectInfo {
         id: "galaxy",
@@ -306,7 +306,7 @@ pub const EFFECTS: &[EffectInfo] = &[
         uses_color: false,
         uses_highlight: false,
         uses_speed: true,
-        uses_direction: true,
+        uses_direction: false,
     },
     EffectInfo {
         id: "eclipse",
@@ -316,7 +316,7 @@ pub const EFFECTS: &[EffectInfo] = &[
         uses_color: false,
         uses_highlight: false,
         uses_speed: true,
-        uses_direction: true,
+        uses_direction: false,
     },
     EffectInfo {
         id: "void",
@@ -414,7 +414,7 @@ pub const EFFECTS: &[EffectInfo] = &[
         id: "stealth",
         name: "Stealth Tactical",
         category: "Tactical",
-        description: "Ultra-low-observable dimmed crimson night-vision tactical glow",
+        description: "Covert night-vision green tactical glow highlighting WASD and arrow keys",
         uses_color: false,
         uses_highlight: false,
         uses_speed: true,
@@ -468,7 +468,7 @@ pub const EFFECTS: &[EffectInfo] = &[
         uses_color: false,
         uses_highlight: false,
         uses_speed: true,
-        uses_direction: true,
+        uses_direction: false,
     },
     // --- Exotic Color Harmonies (45..50) ---
     EffectInfo {
@@ -533,16 +533,17 @@ pub const EFFECTS: &[EffectInfo] = &[
     },
 ];
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Scene {
     pub effects: HashMap<u8, Effect>,
     pub keys: HashMap<u8, Key>,
+    pub alc_keys: [Key; 6],
 }
 
 /// Universal rendered RGB frame usable by every backend:
 /// per-key keyboards, 3-zone laptops, 6-zone ALC lightbars, OpenRGB LED strips,
 /// and single-zone/monochrome kernel sysfs backlights.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RgbFrame {
     pub keys: HashMap<u8, (u8, u8, u8)>,
     pub zones_3: [(u8, u8, u8); 3],
@@ -584,6 +585,38 @@ impl RgbFrame {
         let (r, g, b) = self.average;
         (0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32) / 255.0
     }
+
+    /// Copy scaled colors into an existing `RgbFrame`, reusing `out.keys` capacity
+    /// so repeated non-ALC streaming ticks avoid per-frame `HashMap` allocations.
+    pub fn scale_into(&self, factor: f32, out: &mut RgbFrame) {
+        let f = factor.clamp(0.0, 1.0);
+        out.keys.clear();
+        if out.keys.capacity() < self.keys.len() {
+            out.keys.reserve(self.keys.len() - out.keys.capacity());
+        }
+        for (&code, &c) in &self.keys {
+            out.keys.insert(code, scale_color(c, f));
+        }
+        for (dst, &src) in out.zones_3.iter_mut().zip(self.zones_3.iter()) {
+            *dst = scale_color(src, f);
+        }
+        for (dst, &src) in out.alc_zones.iter_mut().zip(self.alc_zones.iter()) {
+            *dst = scale_color(src, f);
+        }
+        out.average = scale_color(self.average, f);
+    }
+
+    /// Return a cloned frame with all keys and zones scaled by `factor` (`0.0..=1.0`).
+    pub fn scaled_by(&self, factor: f32) -> Self {
+        let mut out = RgbFrame {
+            keys: HashMap::with_capacity(self.keys.len()),
+            zones_3: [BLACK; 3],
+            alc_zones: [BLACK; 6],
+            average: BLACK,
+        };
+        self.scale_into(factor, &mut out);
+        out
+    }
 }
 
 fn lerp_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
@@ -601,7 +634,7 @@ fn lerp_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
     )
 }
 
-fn scale_color(rgb: (u8, u8, u8), brightness: f32) -> (u8, u8, u8) {
+pub fn scale_color(rgb: (u8, u8, u8), brightness: f32) -> (u8, u8, u8) {
     let b = if brightness.is_finite() {
         brightness.clamp(0.0, 1.0)
     } else {
@@ -623,25 +656,27 @@ fn period(speed: f32, slow: f32, fast: f32) -> f32 {
     slow * (fast / slow).powf(s)
 }
 
-/// Ensure ALC lightbar & dragon logo zone IDs (0..=5) are always populated
-/// from representative keyboard positions so every preset animates the lightbar too.
+/// Ensure `scene.alc_keys[0..6]` and legacy `scene.keys` IDs (`0..=3`) are always
+/// populated from representative keyboard positions without ever overwriting HID keys `0x04` (`A`)
+/// or `0x05` (`B`).
 fn populate_alc_zones(scene: &mut Scene) {
-    let mapping: &[(u8, &[u8])] = &[
+    let mapping: &[(usize, &[u8])] = &[
         (0, &[0x1D, 0x04, 0x1A, 0x29]), // Left lightbar (Z / A / W / Esc)
         (1, &[0x06, 0x0A, 0x2C, 0x0B]), // Center lightbar (C / G / Space / H)
-        (2, &[0x38, 0x28, 0x4F, 0x58]), // Right lightbar (/ / Enter / Right)
-        (3, &[0x2C, 0x0B, 0x1A, 0x04]), // Dragon logo
-        (4, &[0x38, 0x59, 0x28, 0x0E]), // Extended lightbar
-        (5, &[0x0B, 0x0A, 0x2C, 0x06]), // Dragon logo ext
+        (2, &[0x38, 0x28, 0x4F, 0x58]), // Right lightbar (/ / Enter / Right / NumEnter)
+        (3, &[0x2C, 0x0B, 0x1A, 0x04]), // Logo (Space / H / W / A)
+        (4, &[0x4F, 0x59, 0x38, 0x58]), // Extended lightbar (Right / Num1 / / / NumEnter)
+        (5, &[0x0B, 0x0A, 0x2C, 0x06]), // Logo ext (H / G / Space / C)
     ];
     let fallback = scene.keys.values().next().copied().unwrap_or_default();
     for &(zid, candidates) in mapping {
-        if !scene.keys.contains_key(&zid) {
-            let chosen = candidates
-                .iter()
-                .find_map(|code| scene.keys.get(code).copied())
-                .unwrap_or(fallback);
-            scene.keys.insert(zid, chosen);
+        let chosen = candidates
+            .iter()
+            .find_map(|code| scene.keys.get(code).copied())
+            .unwrap_or(fallback);
+        scene.alc_keys[zid] = chosen;
+        if zid < 4 && !scene.keys.contains_key(&(zid as u8)) {
+            scene.keys.insert(zid as u8, chosen);
         }
     }
 }
@@ -674,14 +709,44 @@ fn all_keys_matching<F>(f: F) -> HashMap<u8, Key>
 where
     F: Fn() -> Key,
 {
-    let mut map = HashMap::with_capacity(layout::keys().len() + 6);
+    let mut map = HashMap::with_capacity(layout::keys().len() + 4);
     for k in layout::keys() {
         map.insert(k.code, f());
     }
-    for zid in 0..6u8 {
+    for zid in 0..4u8 {
         map.insert(zid, f());
     }
     map
+}
+
+/// Build 8 staggered slot effects using actual `fade()`-clamped active durations so slots
+/// never stretch or clip fade-outs at high speed.
+fn build_staggered_slots(
+    base: (u8, u8, u8),
+    active_frames: &[((u8, u8, u8), u16)],
+    p: f32,
+) -> HashMap<u8, Effect> {
+    let (active_tr, _) = fade(base, active_frames);
+    let active_ticks: u16 = active_tr.iter().map(|t| t.duration).sum();
+    let p_ticks = units(p).max(active_ticks.saturating_add((STAR_SLOTS as u16) - 1));
+    let span = p_ticks - active_ticks;
+
+    let mut effects = HashMap::with_capacity(STAR_SLOTS);
+    for slot in 0..STAR_SLOTS {
+        let offset_ticks = ((slot as u32 * span as u32) / ((STAR_SLOTS - 1) as u32)) as u16;
+        let mut frames = Vec::with_capacity(active_frames.len() + 2);
+        if offset_ticks > 0 {
+            frames.push((base, offset_ticks));
+        }
+        frames.extend_from_slice(active_frames);
+        let rest_ticks = p_ticks.saturating_sub(offset_ticks + active_ticks);
+        if rest_ticks > 0 {
+            frames.push((base, rest_ticks));
+        }
+        let (transitions, _) = fade(base, &frames);
+        effects.insert(slot as u8, Effect::new(base, transitions, None));
+    }
+    effects
 }
 
 fn make_rainbow(brightness: f32, p: f32) -> Effect {
@@ -770,6 +835,7 @@ fn build_scene_inner(settings: &Settings) -> Scene {
         return Scene {
             effects: HashMap::new(),
             keys,
+            alc_keys: [Key::default(); 6],
         };
     }
 
@@ -788,7 +854,11 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                 effect: 0,
                 ..Default::default()
             });
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "reactive" => {
             let raw_high = parse_color(&settings.highlight).unwrap_or((255, 255, 255));
@@ -805,6 +875,7 @@ fn build_scene_inner(settings: &Settings) -> Scene {
             Scene {
                 effects: HashMap::new(),
                 keys,
+                alc_keys: [Key::default(); 6],
             }
         }
         "breathing" => {
@@ -822,7 +893,11 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                 effect: 0,
                 ..Default::default()
             });
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "spectrum" => {
             let eff = make_rainbow(settings.brightness, period(settings.speed, 30.0, 2.0));
@@ -833,10 +908,14 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                 effect: 0,
                 ..Default::default()
             });
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "rainbow" => {
-            let mut eff = make_rainbow(settings.brightness, period(settings.speed, 12.0, 1.5));
+            let mut eff = make_rainbow(settings.brightness, period(settings.speed, 12.0, 2.0));
             eff.wave = Some(get_wave(settings));
             let mut effects = HashMap::new();
             effects.insert(0, eff);
@@ -845,7 +924,11 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                 effect: 0,
                 ..Default::default()
             });
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "wave" => {
             let p = period(settings.speed, 6.0, 1.0);
@@ -863,35 +946,25 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                 effect: 0,
                 ..Default::default()
             });
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "starlight" => {
             let p = period(settings.speed, 6.0, 1.0);
-            let rise = p * 0.12;
-            let fall = p * 0.28;
-            let mut effects = HashMap::new();
+            let min_t = protocol::min_fade_ticks(BLACK, color);
+            let rise_ticks = units(p * 0.12).max(min_t);
+            let fall_ticks = units(p * 0.28).max(min_t);
+            let effects =
+                build_staggered_slots(BLACK, &[(color, rise_ticks), (BLACK, fall_ticks)], p);
 
-            for slot in 0..STAR_SLOTS {
-                let offset = (slot as f32) * (p - rise - fall) / ((STAR_SLOTS - 1) as f32);
-                let mut frames = Vec::new();
-                if offset >= TIME_UNIT {
-                    frames.push((BLACK, units(offset)));
-                }
-                frames.push((color, units(rise)));
-                frames.push((BLACK, units(fall)));
-                let rest = p - offset - rise - fall;
-                if rest >= TIME_UNIT {
-                    frames.push((BLACK, units(rest)));
-                }
-                let (transitions, _) = fade(BLACK, &frames);
-                effects.insert(slot as u8, Effect::new(BLACK, transitions, None));
-            }
-
-            let mut codes: Vec<u8> = layout::get_keys().iter().map(|k| k.code).collect();
+            let mut codes: Vec<u8> = layout::keys().iter().map(|k| k.code).collect();
             let mut rng = rand::rngs::StdRng::seed_from_u64(7);
             codes.shuffle(&mut rng);
 
-            let mut keys = HashMap::new();
+            let mut keys = HashMap::with_capacity(codes.len());
             for (i, code) in codes.into_iter().enumerate() {
                 keys.insert(
                     code,
@@ -902,36 +975,40 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                     },
                 );
             }
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "fire" => {
-            let p = period(settings.speed, 3.5, 0.7);
+            let p = period(settings.speed, 3.2, 0.7);
             let colors = [
-                (255, 20, 0),
-                (255, 80, 0),
-                (255, 160, 0),
-                (255, 230, 20),
-                (200, 10, 0),
-                (255, 110, 0),
-                (255, 200, 10),
-                (180, 5, 0),
+                (65, 6, 0),
+                (220, 35, 0),
+                (255, 95, 0),
+                (255, 175, 15),
+                (140, 14, 0),
+                (255, 65, 0),
+                (255, 220, 60),
+                (90, 8, 0),
             ];
             let step = units(p / 4.0);
-            let mut effects = HashMap::new();
+            let mut effects = HashMap::with_capacity(STAR_SLOTS);
             for slot in 0..STAR_SLOTS {
                 let ca = scale_color(colors[slot % colors.len()], settings.brightness);
                 let cb = scale_color(colors[(slot + 2) % colors.len()], settings.brightness);
-                let cc = scale_color(colors[(slot + 4) % colors.len()], settings.brightness);
+                let cc = scale_color(colors[(slot + 5) % colors.len()], settings.brightness);
                 let frames = &[(cb, step), (cc, step), (ca, step * 2)];
                 let (transitions, _) = fade(ca, frames);
                 effects.insert(slot as u8, Effect::new(ca, transitions, None));
             }
 
-            let mut codes: Vec<u8> = layout::get_keys().iter().map(|k| k.code).collect();
+            let mut codes: Vec<u8> = layout::keys().iter().map(|k| k.code).collect();
             let mut rng = rand::rngs::StdRng::seed_from_u64(42);
             codes.shuffle(&mut rng);
 
-            let mut keys = HashMap::new();
+            let mut keys = HashMap::with_capacity(codes.len());
             for (i, code) in codes.into_iter().enumerate() {
                 keys.insert(
                     code,
@@ -942,7 +1019,11 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                     },
                 );
             }
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "aurora" => {
             // Ethereal northern lights: slow drifting curtains of neon cyan, emerald green and violet
@@ -963,7 +1044,7 @@ fn build_scene_inner(settings: &Settings) -> Scene {
             effects.insert(0, Effect::new(c_green, tr_g, None));
             effects.insert(1, Effect::new(c_purple, tr_p, None));
             let mut keys = HashMap::new();
-            for k in layout::get_keys() {
+            for k in layout::keys() {
                 let slot = if ((k.x + k.y * 1.5) as usize).is_multiple_of(2) {
                     0
                 } else {
@@ -978,7 +1059,11 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                     },
                 );
             }
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "neon" => {
             // Synthwave Outrun: hot magenta base with cyan digital scanlines
@@ -992,7 +1077,7 @@ fn build_scene_inner(settings: &Settings) -> Scene {
             effects.insert(0, Effect::new(hot_magenta, tr0, None));
             effects.insert(1, Effect::new(outrun_cyan, tr1, None));
             let mut keys = HashMap::new();
-            for k in layout::get_keys() {
+            for k in layout::keys() {
                 let slot = if (k.y as usize).is_multiple_of(2) {
                     0
                 } else {
@@ -1007,7 +1092,11 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                     },
                 );
             }
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "cyberpunk" => {
             // High-voltage cyber contrast: sharp pulsating yellow keys with cyan laser scanline
@@ -1026,7 +1115,7 @@ fn build_scene_inner(settings: &Settings) -> Scene {
             effects.insert(0, Effect::new(cyber_yellow, tr_y, Some(get_wave(settings))));
             effects.insert(1, Effect::new(cyber_cyan, tr_c, None));
             let mut keys = HashMap::new();
-            for k in layout::get_keys() {
+            for k in layout::keys() {
                 let slot = if (k.code % 4) == 0 { 1 } else { 0 };
                 keys.insert(
                     k.code,
@@ -1037,25 +1126,29 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                     },
                 );
             }
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "vaporwave" => {
-            // Dreamy 80s aesthetic: smooth color shift across pastel violet, cyan and peach
-            let p = period(settings.speed, 9.0, 1.4);
-            let v_pink = scale_color((255, 115, 205), settings.brightness);
-            let v_cyan = scale_color((0, 210, 255), settings.brightness);
-            let v_peach = scale_color((255, 180, 140), settings.brightness);
-            let v_purple = scale_color((170, 90, 255), settings.brightness);
+            // Deep 80s dusk synthwave: indigo valley, electric violet, aqua, and neon pink
+            let p = period(settings.speed, 8.5, 1.4);
+            let v_valley = scale_color((28, 0, 82), settings.brightness);
+            let v_violet = scale_color((140, 0, 255), settings.brightness);
+            let v_aqua = scale_color((0, 235, 225), settings.brightness);
+            let v_pink = scale_color((255, 95, 175), settings.brightness);
             let step = units(p * 0.25);
-            let mut effects = HashMap::new();
-            let pal = [v_pink, v_cyan, v_peach, v_purple];
+            let mut effects = HashMap::with_capacity(4);
+            let pal = [v_valley, v_violet, v_aqua, v_pink];
             for (slot, &col) in pal.iter().enumerate() {
                 let next = pal[(slot + 1) % 4];
                 let (tr, _) = fade(col, &[(next, step), (col, step)]);
                 effects.insert(slot as u8, Effect::new(col, tr, None));
             }
-            let mut keys = HashMap::new();
-            for k in layout::get_keys() {
+            let mut keys = HashMap::with_capacity(layout::keys().len());
+            for k in layout::keys() {
                 let slot = ((k.x as usize) + (k.y as usize)) % 4;
                 keys.insert(
                     k.code,
@@ -1066,7 +1159,11 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                     },
                 );
             }
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "ocean" => {
             // Oceanic swell: deep abyssal navy baseline with rhythmic turquoise crest swells
@@ -1100,7 +1197,11 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                 effect: 0,
                 ..Default::default()
             });
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "sunset" => {
             // Miami horizon gradient: static vertical elevation gradient with gentle golden breeze
@@ -1117,7 +1218,7 @@ fn build_scene_inner(settings: &Settings) -> Scene {
             effects.insert(1, Effect::new(orange, tr1, None));
             effects.insert(2, Effect::new(violet, tr2, None));
             let mut keys = HashMap::new();
-            for k in layout::get_keys() {
+            for k in layout::keys() {
                 let slot = if k.y < 2.0 {
                     2
                 } else if k.y < 4.0 {
@@ -1134,7 +1235,11 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                     },
                 );
             }
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "magma" => {
             // Molten volcanic flow: cracked dark volcanic rock surging with glowing orange magma
@@ -1161,7 +1266,7 @@ fn build_scene_inner(settings: &Settings) -> Scene {
             );
             effects.insert(1, Effect::new(magma_hot, tr_core, None));
             let mut keys = HashMap::new();
-            for k in layout::get_keys() {
+            for k in layout::keys() {
                 let slot = if (k.code % 3) == 0 { 1 } else { 0 };
                 keys.insert(
                     k.code,
@@ -1172,7 +1277,11 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                     },
                 );
             }
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "blizzard" => {
             // Arctic blizzard: icy howling polar whites and cyan frost gusts across keys
@@ -1180,30 +1289,22 @@ fn build_scene_inner(settings: &Settings) -> Scene {
             let ice_white = scale_color((255, 255, 255), settings.brightness);
             let ice_cyan = scale_color((130, 230, 255), settings.brightness);
             let ice_blue = scale_color((0, 60, 160), settings.brightness);
-            let gust = p * 0.12;
-            let linger = p * 0.28;
-            let active = gust + linger;
-            let mut effects = HashMap::new();
-            for slot in 0..STAR_SLOTS {
-                let offset = (slot as f32) * (p - active) / ((STAR_SLOTS - 1) as f32);
-                let mut frames = Vec::new();
-                if offset >= TIME_UNIT {
-                    frames.push((ice_blue, units(offset)));
-                }
-                frames.push((ice_white, units(gust)));
-                frames.push((ice_cyan, units(linger * 0.5)));
-                frames.push((ice_blue, units(linger * 0.5)));
-                let rest = p - offset - active;
-                if rest >= TIME_UNIT {
-                    frames.push((ice_blue, units(rest)));
-                }
-                let (tr, _) = fade(ice_blue, &frames);
-                effects.insert(slot as u8, Effect::new(ice_blue, tr, None));
-            }
-            let mut codes: Vec<u8> = layout::get_keys().iter().map(|k| k.code).collect();
+            let gust = units(p * 0.12).max(protocol::min_fade_ticks(ice_blue, ice_white));
+            let linger_a = units(p * 0.14).max(protocol::min_fade_ticks(ice_white, ice_cyan));
+            let linger_b = units(p * 0.14).max(protocol::min_fade_ticks(ice_cyan, ice_blue));
+            let effects = build_staggered_slots(
+                ice_blue,
+                &[
+                    (ice_white, gust),
+                    (ice_cyan, linger_a),
+                    (ice_blue, linger_b),
+                ],
+                p,
+            );
+            let mut codes: Vec<u8> = layout::keys().iter().map(|k| k.code).collect();
             let mut rng = rand::rngs::StdRng::seed_from_u64(24);
             codes.shuffle(&mut rng);
-            let mut keys = HashMap::new();
+            let mut keys = HashMap::with_capacity(codes.len());
             for (i, code) in codes.into_iter().enumerate() {
                 keys.insert(
                     code,
@@ -1214,7 +1315,11 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                     },
                 );
             }
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "nebula" => {
             // Cosmic interstellar cloud: rotating clouds of electric magenta, deep indigo and starburst white
@@ -1235,7 +1340,7 @@ fn build_scene_inner(settings: &Settings) -> Scene {
             effects.insert(0, Effect::new(n_magenta, tr0, None));
             effects.insert(1, Effect::new(n_indigo, tr1, None));
             let mut keys = HashMap::new();
-            for k in layout::get_keys() {
+            for k in layout::keys() {
                 let slot = (((k.x * 2.0) as usize) ^ ((k.y * 2.0) as usize)) % 2;
                 keys.insert(
                     k.code,
@@ -1246,7 +1351,11 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                     },
                 );
             }
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "toxic" => {
             // Radioactive biohazard: pulsing acid lime waves with sharp yellow warning strobes
@@ -1265,7 +1374,7 @@ fn build_scene_inner(settings: &Settings) -> Scene {
             effects.insert(0, Effect::new(toxic_dim, tr0, Some(get_wave(settings))));
             effects.insert(1, Effect::new(acid_lime, tr1, None));
             let mut keys = HashMap::new();
-            for k in layout::get_keys() {
+            for k in layout::keys() {
                 let slot = if k.x < 5.0 || k.x > 14.0 { 1 } else { 0 };
                 keys.insert(
                     k.code,
@@ -1276,7 +1385,11 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                     },
                 );
             }
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "sakura" => {
             // Spring blossom: soft petaline pinks gently falling with floating white highlights
@@ -1301,7 +1414,7 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                 effects.insert(slot as u8, Effect::new(col1, tr, None));
             }
             let mut keys = HashMap::new();
-            for k in layout::get_keys() {
+            for k in layout::keys() {
                 let slot = (((k.x * 1.5) as usize) + ((k.y * 2.0) as usize)) % 4;
                 keys.insert(
                     k.code,
@@ -1312,7 +1425,11 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                     },
                 );
             }
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "solar" => {
             // Coronal solar flare: radiating blinding gold and deep fiery core
@@ -1325,7 +1442,7 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                 y: 0.5,
                 along_x: true,
                 along_y: true,
-                wavelength: 0.30,
+                wavelength: settings.wave_size,
                 inward: false,
             };
             let step = units(p * 0.15);
@@ -1345,7 +1462,11 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                 effect: 0,
                 ..Default::default()
             });
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "forest" => {
             // Deep woodland canopy: emerald leaves with dappled golden sunbeams
@@ -1363,7 +1484,7 @@ fn build_scene_inner(settings: &Settings) -> Scene {
             effects.insert(0, Effect::new(forest_emerald, tr0, None));
             effects.insert(1, Effect::new(forest_moss, tr1, None));
             let mut keys = HashMap::new();
-            for k in layout::get_keys() {
+            for k in layout::keys() {
                 let slot = if (k.code % 6) == 0 { 1 } else { 0 };
                 keys.insert(
                     k.code,
@@ -1374,7 +1495,11 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                     },
                 );
             }
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "galaxy" => {
             // Spiral galaxy: deep midnight core with cyan arm rotating around center
@@ -1408,7 +1533,11 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                 effect: 0,
                 ..Default::default()
             });
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "tron" => {
             // High-contrast cyber grid: blue borders/numpad, white laser runner
@@ -1430,7 +1559,7 @@ fn build_scene_inner(settings: &Settings) -> Scene {
             effects.insert(0, Effect::new(grid_dim, tr0, Some(get_wave(settings))));
             effects.insert(1, Effect::new(laser_white, tr1, None));
             let mut keys = HashMap::new();
-            for k in layout::get_keys() {
+            for k in layout::keys() {
                 let slot = if k.x > 14.5 || k.y < 1.0 || k.y > 5.0 {
                     1
                 } else {
@@ -1445,7 +1574,11 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                     },
                 );
             }
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "quantum" => {
             // Quantum Flux: oscillating subatomic energy particles across staggered spatial hashes
@@ -1462,7 +1595,7 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                 effects.insert(slot as u8, Effect::new(col, tr, None));
             }
             let mut keys = HashMap::new();
-            for k in layout::get_keys() {
+            for k in layout::keys() {
                 let slot = (((k.x * 2.0) as usize) ^ ((k.y * 3.0) as usize)) % 4;
                 keys.insert(
                     k.code,
@@ -1473,25 +1606,49 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                     },
                 );
             }
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "overclock" => {
             // Overclock: intense crimson core with rapid orange/white spark pulses
-            let p = period(settings.speed, 2.5, 0.4);
+            let p = period(settings.speed, 3.0, 0.85);
             let hot_red = scale_color((255, 0, 10), settings.brightness);
             let hot_orange = scale_color((255, 120, 0), settings.brightness);
             let white_spark = scale_color((255, 255, 255), settings.brightness);
-            let step = units(p * 0.12);
-            let (tr0, _) = fade(hot_red, &[(hot_orange, step), (hot_red, step * 2)]);
+            let min0 = protocol::min_fade_ticks(hot_red, hot_orange);
+            let min1a = protocol::min_fade_ticks(white_spark, hot_orange);
+            let min1b = protocol::min_fade_ticks(hot_orange, hot_red);
+            let min1c = protocol::min_fade_ticks(hot_red, white_spark);
+
+            let step1a = units(p * 0.12).max(min1a);
+            let mut step1b = units(p * 0.12).max(min1b);
+            let step1c = units(p * 0.12).max(min1c);
+            let tot1 = step1a + step1b + step1c;
+            let tot0 = units(p * 0.12).max(min0) + units(p * 0.24).max(min0);
+            let target_tot = tot0.max(tot1);
+            if tot1 < target_tot {
+                step1b += target_tot - tot1;
+            }
+            let step0_up = (target_tot / 3).max(min0);
+            let step0_down = target_tot.saturating_sub(step0_up).max(min0);
+
+            let (tr0, _) = fade(hot_red, &[(hot_orange, step0_up), (hot_red, step0_down)]);
             let (tr1, _) = fade(
                 white_spark,
-                &[(hot_orange, step), (hot_red, step), (white_spark, step)],
+                &[
+                    (hot_orange, step1a),
+                    (hot_red, step1b),
+                    (white_spark, step1c),
+                ],
             );
             let mut effects = HashMap::new();
             effects.insert(0, Effect::new(hot_red, tr0, None));
             effects.insert(1, Effect::new(white_spark, tr1, None));
-            let mut keys = HashMap::new();
-            for k in layout::get_keys() {
+            let mut keys = HashMap::with_capacity(layout::keys().len());
+            for k in layout::keys() {
                 let slot = if (k.code % 5) == 0 { 1 } else { 0 };
                 keys.insert(
                     k.code,
@@ -1502,37 +1659,34 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                     },
                 );
             }
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "meteor" => {
-            // High-speed incandescent shooting stars on dark backdrop
+            // High-speed icy cobalt/cyan/white comets streaking across midnight sky
             let p = period(settings.speed, 3.0, 0.8);
-            let flash = p * 0.08;
-            let tail = p * 0.22;
-            let active = flash + tail;
-            let meteor_head = scale_color((255, 255, 230), settings.brightness);
-            let meteor_tail = scale_color((255, 140, 20), settings.brightness);
-            let mut effects = HashMap::new();
-            for slot in 0..STAR_SLOTS {
-                let offset = (slot as f32) * (p - active) / ((STAR_SLOTS - 1) as f32);
-                let mut frames = Vec::new();
-                if offset >= TIME_UNIT {
-                    frames.push((BLACK, units(offset)));
-                }
-                frames.push((meteor_head, units(flash)));
-                frames.push((meteor_tail, units(tail * 0.5)));
-                frames.push((BLACK, units(tail * 0.5)));
-                let rest = p - offset - active;
-                if rest >= TIME_UNIT {
-                    frames.push((BLACK, units(rest)));
-                }
-                let (transitions, _) = fade(BLACK, &frames);
-                effects.insert(slot as u8, Effect::new(BLACK, transitions, None));
-            }
-            let mut codes: Vec<u8> = layout::get_keys().iter().map(|k| k.code).collect();
+            let night_sky = scale_color((6, 10, 32), settings.brightness);
+            let meteor_head = scale_color((235, 250, 255), settings.brightness);
+            let meteor_tail = scale_color((35, 175, 255), settings.brightness);
+            let flash = units(p * 0.08).max(protocol::min_fade_ticks(night_sky, meteor_head));
+            let tail_a = units(p * 0.12).max(protocol::min_fade_ticks(meteor_head, meteor_tail));
+            let tail_b = units(p * 0.12).max(protocol::min_fade_ticks(meteor_tail, night_sky));
+            let effects = build_staggered_slots(
+                night_sky,
+                &[
+                    (meteor_head, flash),
+                    (meteor_tail, tail_a),
+                    (night_sky, tail_b),
+                ],
+                p,
+            );
+            let mut codes: Vec<u8> = layout::keys().iter().map(|k| k.code).collect();
             let mut rng = rand::rngs::StdRng::seed_from_u64(88);
             codes.shuffle(&mut rng);
-            let mut keys = HashMap::new();
+            let mut keys = HashMap::with_capacity(codes.len());
             for (i, code) in codes.into_iter().enumerate() {
                 keys.insert(
                     code,
@@ -1543,7 +1697,11 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                     },
                 );
             }
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "supernova" => {
             // Blinding explosion flash decaying outward through violet and amber
@@ -1553,7 +1711,7 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                 y: 0.5,
                 along_x: true,
                 along_y: true,
-                wavelength: 0.35,
+                wavelength: settings.wave_size,
                 inward: false,
             };
             let flash = units(p * 0.10);
@@ -1579,31 +1737,36 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                 effect: 0,
                 ..Default::default()
             });
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "eclipse" => {
-            // Dark totality disk with bright golden corona ring expanding from center
+            // Dramatic dark totality ringed by a crisp blazing golden-white corona
             let p = period(settings.speed, 6.0, 1.0);
-            let corona_gold = scale_color((255, 200, 40), settings.brightness);
-            let corona_white = scale_color((255, 245, 220), settings.brightness);
-            let deep_shadow = scale_color((10, 0, 25), settings.brightness);
+            let corona_gold = scale_color((255, 185, 20), settings.brightness);
+            let corona_white = scale_color((255, 250, 225), settings.brightness);
+            let deep_shadow = scale_color((4, 2, 12), settings.brightness);
             let ring_wave = Wave {
                 x: 0.5,
                 y: 0.5,
                 along_x: true,
                 along_y: true,
-                wavelength: 0.25,
+                wavelength: settings.wave_size,
                 inward: false,
             };
-            let step = units(p * 0.18);
-            let linger = units(p * 0.24);
-            let shadow_time = units(p * 0.40);
+            let rise = units(p * 0.12);
+            let peak = units(p * 0.10);
+            let fall = units(p * 0.20);
+            let shadow_time = units(p * 0.58);
             let (tr, _) = fade(
                 deep_shadow,
                 &[
-                    (corona_gold, step),
-                    (corona_white, step),
-                    (corona_gold, linger),
+                    (corona_gold, rise),
+                    (corona_white, peak),
+                    (deep_shadow, fall),
                     (deep_shadow, shadow_time),
                 ],
             );
@@ -1614,7 +1777,11 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                 effect: 0,
                 ..Default::default()
             });
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "dusk" => {
             // Twilight gradient: soothing lavender wash with deep navy shadows
@@ -1628,7 +1795,7 @@ fn build_scene_inner(settings: &Settings) -> Scene {
             effects.insert(0, Effect::new(dusk_lav, tr0, None));
             effects.insert(1, Effect::new(dusk_navy, tr1, None));
             let mut keys = HashMap::new();
-            for k in layout::get_keys() {
+            for k in layout::keys() {
                 let slot = if (k.code % 2) == 0 { 0 } else { 1 };
                 keys.insert(
                     k.code,
@@ -1639,14 +1806,19 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                     },
                 );
             }
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "emerald" => {
-            // Emerald Isle: deep green field with sparkling crystalline seafoam ripples
+            // Emerald Isle: multi-hue malachite, vivid emerald, mint seafoam, and lagoon teal
             let p = period(settings.speed, 6.0, 0.9);
-            let em_deep = scale_color((0, 120, 50), settings.brightness);
-            let em_bright = scale_color((0, 240, 120), settings.brightness);
-            let seafoam = scale_color((180, 255, 220), settings.brightness);
+            let em_deep = scale_color((0, 60, 38), settings.brightness);
+            let em_bright = scale_color((0, 235, 105), settings.brightness);
+            let seafoam = scale_color((105, 255, 215), settings.brightness);
+            let lagoon = scale_color((0, 175, 185), settings.brightness);
             let wave_diag = Wave {
                 x: 0.0,
                 y: 0.0,
@@ -1658,7 +1830,12 @@ fn build_scene_inner(settings: &Settings) -> Scene {
             let step = units(p * 0.25);
             let (tr, _) = fade(
                 em_deep,
-                &[(em_bright, step), (seafoam, step), (em_deep, step)],
+                &[
+                    (em_bright, step),
+                    (seafoam, step),
+                    (lagoon, step),
+                    (em_deep, step),
+                ],
             );
             let mut effects = HashMap::new();
             effects.insert(0, Effect::new(em_deep, tr, Some(wave_diag)));
@@ -1667,7 +1844,11 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                 effect: 0,
                 ..Default::default()
             });
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "amethyst" => {
             // Amethyst geode: deep royal violet core with diamond facet shimmers
@@ -1675,30 +1856,23 @@ fn build_scene_inner(settings: &Settings) -> Scene {
             let violet_deep = scale_color((70, 0, 140), settings.brightness);
             let magenta_bright = scale_color((220, 40, 220), settings.brightness);
             let crystal_white = scale_color((250, 230, 255), settings.brightness);
-            let shimmer = p * 0.12;
-            let glow = p * 0.34;
-            let active = shimmer + glow;
-            let mut effects = HashMap::new();
-            for slot in 0..STAR_SLOTS {
-                let offset = (slot as f32) * (p - active) / ((STAR_SLOTS - 1) as f32);
-                let mut frames = Vec::new();
-                if offset >= TIME_UNIT {
-                    frames.push((violet_deep, units(offset)));
-                }
-                frames.push((crystal_white, units(shimmer)));
-                frames.push((magenta_bright, units(glow * 0.5)));
-                frames.push((violet_deep, units(glow * 0.5)));
-                let rest = p - offset - active;
-                if rest >= TIME_UNIT {
-                    frames.push((violet_deep, units(rest)));
-                }
-                let (tr, _) = fade(violet_deep, &frames);
-                effects.insert(slot as u8, Effect::new(violet_deep, tr, None));
-            }
-            let mut codes: Vec<u8> = layout::get_keys().iter().map(|k| k.code).collect();
+            let shimmer = units(p * 0.12).max(protocol::min_fade_ticks(violet_deep, crystal_white));
+            let glow_a =
+                units(p * 0.17).max(protocol::min_fade_ticks(crystal_white, magenta_bright));
+            let glow_b = units(p * 0.17).max(protocol::min_fade_ticks(magenta_bright, violet_deep));
+            let effects = build_staggered_slots(
+                violet_deep,
+                &[
+                    (crystal_white, shimmer),
+                    (magenta_bright, glow_a),
+                    (violet_deep, glow_b),
+                ],
+                p,
+            );
+            let mut codes: Vec<u8> = layout::keys().iter().map(|k| k.code).collect();
             let mut rng = rand::rngs::StdRng::seed_from_u64(57);
             codes.shuffle(&mut rng);
-            let mut keys = HashMap::new();
+            let mut keys = HashMap::with_capacity(codes.len());
             for (i, code) in codes.into_iter().enumerate() {
                 keys.insert(
                     code,
@@ -1709,13 +1883,18 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                     },
                 );
             }
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "golden" => {
-            // Golden hour: warm amber wash propagating inward with soft orange glow
+            // Golden hour: editorial champagne-gold, rose-gold, honey-amber, and warm ivory
             let p = period(settings.speed, 7.0, 1.1);
-            let gold_core = scale_color((255, 190, 0), settings.brightness);
-            let gold_amber = scale_color((230, 90, 0), settings.brightness);
+            let rose_gold = scale_color((255, 120, 90), settings.brightness);
+            let honey = scale_color((255, 205, 70), settings.brightness);
+            let ivory = scale_color((255, 240, 190), settings.brightness);
             let wave_in = Wave {
                 x: 0.5,
                 y: 0.5,
@@ -1724,16 +1903,23 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                 wavelength: 0.50,
                 inward: true,
             };
-            let step = units(p * 0.40);
-            let (tr, _) = fade(gold_core, &[(gold_amber, step), (gold_core, step)]);
+            let step = units(p * 0.33);
+            let (tr, _) = fade(
+                rose_gold,
+                &[(honey, step), (ivory, step), (rose_gold, step)],
+            );
             let mut effects = HashMap::new();
-            effects.insert(0, Effect::new(gold_core, tr, Some(wave_in)));
+            effects.insert(0, Effect::new(rose_gold, tr, Some(wave_in)));
             let keys = all_keys_matching(|| Key {
                 mode: MODE_EFFECT,
                 effect: 0,
                 ..Default::default()
             });
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "sonar" => {
             // Concentric sonar ping expanding outwards from center
@@ -1745,7 +1931,7 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                 y: 0.5,
                 along_x: true,
                 along_y: true,
-                wavelength: 0.20,
+                wavelength: settings.wave_size,
                 inward: false,
             };
             let flash = units(p * 0.15);
@@ -1759,21 +1945,33 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                 effect: 0,
                 ..Default::default()
             });
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "lavender" => {
-            // Lavender fields: gentle swaying breeze across vertical columns
-            let p = period(settings.speed, 6.0, 1.0);
-            let lav_soft = scale_color((210, 180, 255), settings.brightness);
-            let lav_deep = scale_color((120, 60, 200), settings.brightness);
-            let step = units(p * 0.30);
-            let (tr0, _) = fade(lav_soft, &[(lav_deep, step), (lav_soft, step)]);
-            let (tr1, _) = fade(lav_deep, &[(lav_soft, step), (lav_deep, step)]);
-            let mut effects = HashMap::new();
-            effects.insert(0, Effect::new(lav_soft, tr0, None));
-            effects.insert(1, Effect::new(lav_deep, tr1, None));
-            let mut keys = HashMap::new();
-            for k in layout::get_keys() {
+            // Lavender fields: silver-blue mist, lilac, royal iris, and dusty rose-violet
+            let p = period(settings.speed, 6.5, 1.0);
+            let mist = scale_color((165, 195, 255), settings.brightness);
+            let lilac = scale_color((205, 150, 255), settings.brightness);
+            let iris = scale_color((95, 42, 210), settings.brightness);
+            let rose = scale_color((220, 135, 225), settings.brightness);
+            let step = units(p * 0.25);
+            let (tr0, _) = fade(
+                mist,
+                &[(lilac, step), (iris, step), (rose, step), (mist, step)],
+            );
+            let (tr1, _) = fade(
+                iris,
+                &[(rose, step), (mist, step), (lilac, step), (iris, step)],
+            );
+            let mut effects = HashMap::with_capacity(2);
+            effects.insert(0, Effect::new(mist, tr0, None));
+            effects.insert(1, Effect::new(iris, tr1, None));
+            let mut keys = HashMap::with_capacity(layout::keys().len());
+            for k in layout::keys() {
                 let slot = ((k.x as usize) / 3) % 2;
                 keys.insert(
                     k.code,
@@ -1784,14 +1982,19 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                     },
                 );
             }
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "inferno" => {
-            // Raging hellfire: fast ascending wall of fire surging from spacebar upwards
-            let p = period(settings.speed, 2.5, 0.4);
-            let flame_red = scale_color((255, 0, 10), settings.brightness);
-            let flame_orange = scale_color((255, 100, 0), settings.brightness);
-            let flame_yellow = scale_color((255, 230, 0), settings.brightness);
+            // Raging hellfire: charred obsidian ash surging into crimson, scarlet, and white-hot flame
+            let p = period(settings.speed, 2.8, 0.5);
+            let ash = scale_color((14, 0, 2), settings.brightness);
+            let crimson = scale_color((210, 0, 15), settings.brightness);
+            let scarlet = scale_color((255, 48, 0), settings.brightness);
+            let white_hot = scale_color((255, 235, 140), settings.brightness);
             let wave_up = Wave {
                 x: 0.5,
                 y: 1.0,
@@ -1800,23 +2003,29 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                 wavelength: 0.30,
                 inward: false,
             };
-            let step = units(p * 0.15);
+            let step = units(p * 0.20);
+            let cool = units(p * 0.40);
             let (tr, _) = fade(
-                flame_red,
+                ash,
                 &[
-                    (flame_orange, step),
-                    (flame_yellow, step),
-                    (flame_red, step * 2),
+                    (crimson, step),
+                    (scarlet, step),
+                    (white_hot, step),
+                    (ash, cool),
                 ],
             );
             let mut effects = HashMap::new();
-            effects.insert(0, Effect::new(flame_red, tr, Some(wave_up)));
+            effects.insert(0, Effect::new(ash, tr, Some(wave_up)));
             let keys = all_keys_matching(|| Key {
                 mode: MODE_EFFECT,
                 effect: 0,
                 ..Default::default()
             });
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "cotton" => {
             // Cotton candy: alternating baby blue and bubblegum pink zones
@@ -1830,7 +2039,7 @@ fn build_scene_inner(settings: &Settings) -> Scene {
             effects.insert(0, Effect::new(cotton_pink, tr_p, None));
             effects.insert(1, Effect::new(cotton_blue, tr_b, None));
             let mut keys = HashMap::new();
-            for k in layout::get_keys() {
+            for k in layout::keys() {
                 let slot = if k.x < 10.0 { 0 } else { 1 };
                 keys.insert(
                     k.code,
@@ -1841,7 +2050,11 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                     },
                 );
             }
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "citrus" => {
             // Zesty splash: sparkling lime and orange lemon bursts across numpad and letters
@@ -1859,7 +2072,7 @@ fn build_scene_inner(settings: &Settings) -> Scene {
             effects.insert(0, Effect::new(c_lime, tr0, None));
             effects.insert(1, Effect::new(c_orange, tr1, None));
             let mut keys = HashMap::new();
-            for k in layout::get_keys() {
+            for k in layout::keys() {
                 let slot = if (k.code % 3) == 0 { 1 } else { 0 };
                 keys.insert(
                     k.code,
@@ -1870,7 +2083,11 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                     },
                 );
             }
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "monochrome" => {
             // Pure silver ripple: high-contrast monochrome sweep from pitch black to brilliant white
@@ -1887,7 +2104,11 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                 effect: 0,
                 ..Default::default()
             });
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "mirage" => {
             // Desert mirage: warm sand dunes with turquoise oasis pool in the center
@@ -1913,7 +2134,7 @@ fn build_scene_inner(settings: &Settings) -> Scene {
             effects.insert(0, Effect::new(sand_gold, tr_sand, None));
             effects.insert(1, Effect::new(oasis_teal, tr_oasis, None));
             let mut keys = HashMap::new();
-            for k in layout::get_keys() {
+            for k in layout::keys() {
                 let slot = if k.x >= 6.0 && k.x <= 13.0 && k.y >= 2.0 && k.y <= 4.0 {
                     1
                 } else {
@@ -1928,7 +2149,11 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                     },
                 );
             }
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "matrix" => {
             let p = period(settings.speed, 6.0, 1.0);
@@ -1956,52 +2181,83 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                 effect: 0,
                 ..Default::default()
             });
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "lightning" => {
-            let p = period(settings.speed, 3.5, 0.5);
-            let t_flash = units(p * 0.06);
-            let t_gap = units(p * 0.04);
-            let t_wait = units(p * 0.70);
-            let c_bolt = scale_color((220, 240, 255), settings.brightness);
-            let c_dark = scale_color((10, 15, 30), settings.brightness);
-            let frames = &[
-                (c_bolt, t_flash),
-                (c_dark, t_gap),
-                (c_bolt, t_flash),
-                (c_dark, t_wait),
-            ];
-            let (transitions, _) = fade(c_dark, frames);
-            let mut effects = HashMap::new();
-            effects.insert(0, Effect::new(c_dark, transitions, None));
-            let keys = all_keys_matching(|| Key {
-                mode: MODE_EFFECT,
-                effect: 0,
-                ..Default::default()
-            });
-            Scene { effects, keys }
+            // Authentic thunderstorm: moody dark storm sky with 8 staggered electric bolt clusters
+            let p = period(settings.speed, 4.2, 0.9);
+            let c_sky = scale_color((8, 12, 34), settings.brightness);
+            let c_arc = scale_color((140, 210, 255), settings.brightness);
+            let c_bolt = scale_color((255, 255, 255), settings.brightness);
+            let flash1 = units(p * 0.04).max(protocol::min_fade_ticks(c_sky, c_bolt));
+            let gap = units(p * 0.03).max(protocol::min_fade_ticks(c_bolt, c_arc));
+            let flash2 = units(p * 0.04).max(protocol::min_fade_ticks(c_arc, c_bolt));
+            let decay = units(p * 0.09).max(protocol::min_fade_ticks(c_bolt, c_sky));
+            let effects = build_staggered_slots(
+                c_sky,
+                &[
+                    (c_bolt, flash1),
+                    (c_arc, gap),
+                    (c_bolt, flash2),
+                    (c_sky, decay),
+                ],
+                p,
+            );
+            let mut codes: Vec<u8> = layout::keys().iter().map(|k| k.code).collect();
+            let mut rng = rand::rngs::StdRng::seed_from_u64(77);
+            codes.shuffle(&mut rng);
+            let mut keys = HashMap::with_capacity(codes.len());
+            for (i, code) in codes.into_iter().enumerate() {
+                keys.insert(
+                    code,
+                    Key {
+                        mode: MODE_EFFECT,
+                        effect: (i % STAR_SLOTS) as u8,
+                        ..Default::default()
+                    },
+                );
+            }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "glitch" => {
             let p = period(settings.speed, 3.0, 0.4);
-            let step = units(p * 0.12);
-            let pause = units(p * 0.4);
-            let mut effects = HashMap::new();
-
             let palette = [
                 scale_color((255, 0, 80), settings.brightness),
                 scale_color((0, 255, 240), settings.brightness),
                 scale_color((255, 255, 255), settings.brightness),
                 scale_color((160, 0, 255), settings.brightness),
             ];
+            let min_t = palette
+                .iter()
+                .map(|&col| protocol::min_fade_ticks(BLACK, col))
+                .max()
+                .unwrap_or(1);
+            let step = units(p * 0.12).max(min_t);
+            let pause = units(p * 0.40).max(1);
+            let mut effects = HashMap::with_capacity(palette.len());
 
             for (slot, &col) in palette.iter().enumerate() {
-                let frames = &[(col, step), (BLACK, step), (col, step), (BLACK, pause)];
+                let frames = &[
+                    (col, step),
+                    (BLACK, step),
+                    (col, step),
+                    (BLACK, step),
+                    (BLACK, pause),
+                ];
                 let (transitions, _) = fade(BLACK, frames);
                 effects.insert(slot as u8, Effect::new(BLACK, transitions, None));
             }
 
-            let mut keys = HashMap::new();
-            for k in layout::get_keys() {
+            let mut keys = HashMap::with_capacity(layout::keys().len());
+            for k in layout::keys() {
                 let slot = ((k.code as usize) ^ (k.x as usize)) % 4;
                 keys.insert(
                     k.code,
@@ -2012,16 +2268,44 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                     },
                 );
             }
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "police" => {
             let p = period(settings.speed, 2.0, 0.4);
-            let t_flash = units(p * 0.1);
-            let t_gap = units(p * 0.05);
-            let t_wait = units(p * 0.35);
-
             let red = scale_color((255, 0, 0), settings.brightness);
             let blue = scale_color((0, 0, 255), settings.brightness);
+            let min_t =
+                protocol::min_fade_ticks(BLACK, red).max(protocol::min_fade_ticks(BLACK, blue));
+            let t_flash = units(p * 0.1).max(min_t);
+            let t_gap = units(p * 0.05).max(min_t);
+
+            let (tr0_active, _) = fade(
+                BLACK,
+                &[
+                    (red, t_flash),
+                    (BLACK, t_gap),
+                    (red, t_flash),
+                    (BLACK, t_gap),
+                ],
+            );
+            let (tr1_active, _) = fade(
+                BLACK,
+                &[
+                    (blue, t_flash),
+                    (BLACK, t_gap),
+                    (blue, t_flash),
+                    (BLACK, t_gap),
+                ],
+            );
+            let active0: u16 = tr0_active.iter().map(|t| t.duration).sum();
+            let active1: u16 = tr1_active.iter().map(|t| t.duration).sum();
+            let half_period = units(p * 0.5).max(active0).max(active1);
+            let wait0 = half_period * 2 - active0;
+            let wait1_after = half_period - active1;
 
             let (tr0, _) = fade(
                 BLACK,
@@ -2030,26 +2314,27 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                     (BLACK, t_gap),
                     (red, t_flash),
                     (BLACK, t_gap),
-                    (BLACK, t_wait * 2),
+                    (BLACK, wait0),
                 ],
             );
-            let (tr1, _) = fade(
-                BLACK,
-                &[
-                    (BLACK, t_wait),
-                    (blue, t_flash),
-                    (BLACK, t_gap),
-                    (blue, t_flash),
-                    (BLACK, t_gap + t_wait),
-                ],
-            );
+            let mut frames1 = vec![
+                (BLACK, half_period),
+                (blue, t_flash),
+                (BLACK, t_gap),
+                (blue, t_flash),
+                (BLACK, t_gap),
+            ];
+            if wait1_after > 0 {
+                frames1.push((BLACK, wait1_after));
+            }
+            let (tr1, _) = fade(BLACK, &frames1);
 
             let mut effects = HashMap::new();
             effects.insert(0, Effect::new(BLACK, tr0, None));
             effects.insert(1, Effect::new(BLACK, tr1, None));
 
-            let mut keys = HashMap::new();
-            for k in layout::get_keys() {
+            let mut keys = HashMap::with_capacity(layout::keys().len());
+            for k in layout::keys() {
                 let slot = if k.x < (layout::WIDTH / 2.0) { 0 } else { 1 };
                 keys.insert(
                     k.code,
@@ -2060,20 +2345,36 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                     },
                 );
             }
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "siren" => {
             let p = period(settings.speed, 2.0, 0.4);
-            let t_flash = units(p * 0.15);
-            let t_wait = units(p * 0.35);
             let amber = scale_color((255, 140, 0), settings.brightness);
-            let (tr0, _) = fade(BLACK, &[(amber, t_flash), (BLACK, t_wait + t_wait)]);
-            let (tr1, _) = fade(BLACK, &[(BLACK, t_wait), (amber, t_flash), (BLACK, t_wait)]);
+            let min_t = protocol::min_fade_ticks(BLACK, amber);
+            let t_up = units(p * 0.15).max(min_t);
+            let t_down = units(p * 0.20).max(min_t);
+            let (tr_active, _) = fade(BLACK, &[(amber, t_up), (BLACK, t_down)]);
+            let active: u16 = tr_active.iter().map(|t| t.duration).sum();
+            let half_period = units(p * 0.5).max(active);
+            let wait0 = half_period * 2 - active;
+            let wait1_after = half_period - active;
+
+            let (tr0, _) = fade(BLACK, &[(amber, t_up), (BLACK, t_down), (BLACK, wait0)]);
+            let mut frames1 = vec![(BLACK, half_period), (amber, t_up), (BLACK, t_down)];
+            if wait1_after > 0 {
+                frames1.push((BLACK, wait1_after));
+            }
+            let (tr1, _) = fade(BLACK, &frames1);
+
             let mut effects = HashMap::new();
             effects.insert(0, Effect::new(BLACK, tr0, None));
             effects.insert(1, Effect::new(BLACK, tr1, None));
-            let mut keys = HashMap::new();
-            for k in layout::get_keys() {
+            let mut keys = HashMap::with_capacity(layout::keys().len());
+            for k in layout::keys() {
                 let slot = if k.x < (layout::WIDTH / 2.0) { 0 } else { 1 };
                 keys.insert(
                     k.code,
@@ -2084,15 +2385,21 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                     },
                 );
             }
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "pulse" => {
             let p = period(settings.speed, 4.0, 0.8);
-            let up1 = units(p * 0.12);
-            let down1 = units(p * 0.15);
-            let up2 = units(p * 0.10);
-            let down2 = units(p * 0.20);
-            let rest = units(p * 0.43);
+            let min_t = protocol::min_fade_ticks(BLACK, color);
+            let up1 = units(p * 0.12).max(min_t);
+            let down1 = units(p * 0.15).max(min_t);
+            let up2 = units(p * 0.10).max(min_t);
+            let down2 = units(p * 0.20).max(min_t);
+            let active = up1 + down1 + up2 + down2;
+            let rest = units(p).saturating_sub(active).max(units(p * 0.25).max(10));
             let frames = &[
                 (color, up1),
                 (BLACK, down1),
@@ -2108,7 +2415,11 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                 effect: 0,
                 ..Default::default()
             });
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "disco" => {
             let p = period(settings.speed, 4.0, 0.8);
@@ -2133,7 +2444,7 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                 effects.insert(slot as u8, Effect::new(ca, transitions, None));
             }
 
-            let mut codes: Vec<u8> = layout::get_keys().iter().map(|k| k.code).collect();
+            let mut codes: Vec<u8> = layout::keys().iter().map(|k| k.code).collect();
             let mut rng = rand::rngs::StdRng::seed_from_u64(13);
             codes.shuffle(&mut rng);
 
@@ -2148,36 +2459,25 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                     },
                 );
             }
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "firefly" => {
             let p = period(settings.speed, 5.0, 0.8);
-            let rise = p * 0.18;
-            let fall = p * 0.32;
             let fly_yellow = scale_color((180, 255, 20), settings.brightness);
-            let mut effects = HashMap::new();
+            let min_t = protocol::min_fade_ticks(BLACK, fly_yellow);
+            let rise = units(p * 0.18).max(min_t);
+            let fall = units(p * 0.32).max(min_t);
+            let effects = build_staggered_slots(BLACK, &[(fly_yellow, rise), (BLACK, fall)], p);
 
-            for slot in 0..STAR_SLOTS {
-                let offset = (slot as f32) * (p - rise - fall) / ((STAR_SLOTS - 1) as f32);
-                let mut frames = Vec::new();
-                if offset >= TIME_UNIT {
-                    frames.push((BLACK, units(offset)));
-                }
-                frames.push((fly_yellow, units(rise)));
-                frames.push((BLACK, units(fall)));
-                let rest = p - offset - rise - fall;
-                if rest >= TIME_UNIT {
-                    frames.push((BLACK, units(rest)));
-                }
-                let (transitions, _) = fade(BLACK, &frames);
-                effects.insert(slot as u8, Effect::new(BLACK, transitions, None));
-            }
-
-            let mut codes: Vec<u8> = layout::get_keys().iter().map(|k| k.code).collect();
+            let mut codes: Vec<u8> = layout::keys().iter().map(|k| k.code).collect();
             let mut rng = rand::rngs::StdRng::seed_from_u64(99);
             codes.shuffle(&mut rng);
 
-            let mut keys = HashMap::new();
+            let mut keys = HashMap::with_capacity(codes.len());
             for (i, code) in codes.into_iter().enumerate() {
                 keys.insert(
                     code,
@@ -2188,21 +2488,30 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                     },
                 );
             }
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "candle" => {
-            let p = period(settings.speed, 3.0, 0.6);
-            let colors = [(255, 140, 20), (255, 90, 10), (230, 70, 5), (255, 160, 30)];
-            let step = units(p / 4.0);
-            let mut effects = HashMap::new();
+            // Intimate slow beeswax candle sway (distinctly softer & calmer than Fire)
+            let p = period(settings.speed, 4.5, 0.9);
+            let dim_wax = scale_color((75, 24, 2), settings.brightness);
+            let warm_glow = scale_color((210, 110, 16), settings.brightness);
+            let soft_tip = scale_color((250, 165, 40), settings.brightness);
+            let step = units(p / 3.0);
+            let pal = [dim_wax, warm_glow, soft_tip, warm_glow];
+            let mut effects = HashMap::with_capacity(4);
             for slot in 0..4 {
-                let ca = scale_color(colors[slot], settings.brightness);
-                let cb = scale_color(colors[(slot + 1) % 4], settings.brightness);
-                let (transitions, _) = fade(ca, &[(cb, step), (ca, step)]);
+                let ca = pal[slot];
+                let cb = pal[(slot + 1) % 4];
+                let cc = pal[(slot + 2) % 4];
+                let (transitions, _) = fade(ca, &[(cb, step), (cc, step), (ca, step)]);
                 effects.insert(slot as u8, Effect::new(ca, transitions, None));
             }
-            let mut keys = HashMap::new();
-            for k in layout::get_keys() {
+            let mut keys = HashMap::with_capacity(layout::keys().len());
+            for k in layout::keys() {
                 let slot = ((k.code as usize) ^ 0x05) % 4;
                 keys.insert(
                     k.code,
@@ -2213,7 +2522,11 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                     },
                 );
             }
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "void" => {
             // Cosmic Deep Void: hypnotic vortex spiral twisting inward into a pitch-black abyss
@@ -2245,7 +2558,11 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                 effect: 0,
                 ..Default::default()
             });
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         "stealth" => {
             // Stealth Tactical: covert military night-vision HUD (dark olive tactical background with scanning NVG green crosshairs on WASD & arrows)
@@ -2266,7 +2583,7 @@ fn build_scene_inner(settings: &Settings) -> Scene {
             effects.insert(0, Effect::new(nvg_green, tr_target, None));
             effects.insert(1, Effect::new(covert_dim, tr_covert, None));
             let mut keys = HashMap::new();
-            for k in layout::get_keys() {
+            for k in layout::keys() {
                 // WASD (0x1a, 0x04, 0x16, 0x07) and Arrows (0x4f, 0x50, 0x51, 0x52) stand out as glowing tactical crosshair targets
                 let is_tactical_key = matches!(
                     k.code,
@@ -2282,7 +2599,11 @@ fn build_scene_inner(settings: &Settings) -> Scene {
                     },
                 );
             }
-            Scene { effects, keys }
+            Scene {
+                effects,
+                keys,
+                alc_keys: [Key::default(); 6],
+            }
         }
         _ => {
             let keys = all_keys_matching(|| Key {
@@ -2293,6 +2614,7 @@ fn build_scene_inner(settings: &Settings) -> Scene {
             Scene {
                 effects: HashMap::new(),
                 keys,
+                alc_keys: [Key::default(); 6],
             }
         }
     }
@@ -2305,17 +2627,35 @@ pub struct CompiledEffect {
     pub total: u16,
 }
 
+const ALC_ZONE_COORDS: [layout::KeySpec; 6] = [
+    layout::KeySpec::new(0, "ALC0", 1.5, 5.0, 3.0, 0.75), // Left lightbar
+    layout::KeySpec::new(1, "ALC1", 8.25, 5.0, 3.0, 0.75), // Center lightbar
+    layout::KeySpec::new(2, "ALC2", 15.0, 5.0, 3.0, 0.75), // Right lightbar
+    layout::KeySpec::new(3, "ALC3", 9.25, 0.25, 1.0, 1.0), // Logo
+    layout::KeySpec::new(4, "ALC4", 17.5, 5.0, 2.0, 0.75), // Extended lightbar
+    layout::KeySpec::new(5, "ALC5", 9.25, 1.25, 1.0, 1.0), // Logo ext
+];
+
 pub struct Simulator {
     pub scene: Scene,
-    compiled_effects: HashMap<u8, CompiledEffect>,
-    delays: HashMap<u8, f32>,
+    compiled_effects: [Option<CompiledEffect>; protocol::MAX_EFFECT_SLOTS],
+    delays: [f32; 256],
+    key_mode: [u8; 256],
+    key_slot: [u8; 256],
+    key_color: [(u8, u8, u8); 256],
+    alc_keys: [Key; 6],
+    alc_delays: [f32; 6],
 }
 
 impl Simulator {
     pub fn new(scene: Scene) -> Self {
-        let mut compiled = HashMap::new();
+        let mut compiled_effects: [Option<CompiledEffect>; protocol::MAX_EFFECT_SLOTS] =
+            Default::default();
         for (&slot, effect) in &scene.effects {
-            let mut segments = Vec::new();
+            if (slot as usize) >= protocol::MAX_EFFECT_SLOTS {
+                continue;
+            }
+            let mut segments = Vec::with_capacity(effect.transitions.len());
             let mut t = 0u16;
             let mut value = (
                 (effect.start.0 as i32) << 4,
@@ -2325,36 +2665,81 @@ impl Simulator {
             for tr in &effect.transitions {
                 segments.push((t, tr.duration, value, tr.slope));
                 value = (
-                    value.0 + (tr.slope.0 as i32) * (tr.duration as i32),
-                    value.1 + (tr.slope.1 as i32) * (tr.duration as i32),
-                    value.2 + (tr.slope.2 as i32) * (tr.duration as i32),
+                    (value.0 + (tr.slope.0 as i32) * (tr.duration as i32)).clamp(0, 255 << 4),
+                    (value.1 + (tr.slope.1 as i32) * (tr.duration as i32)).clamp(0, 255 << 4),
+                    (value.2 + (tr.slope.2 as i32) * (tr.duration as i32)).clamp(0, 255 << 4),
                 );
                 t = t.saturating_add(tr.duration);
             }
-            compiled.insert(
-                slot,
-                CompiledEffect {
-                    segments,
-                    total: t.max(1),
-                },
-            );
+            compiled_effects[slot as usize] = Some(CompiledEffect {
+                segments,
+                total: t.max(1),
+            });
         }
 
-        let mut delays = HashMap::new();
-        for key in layout::get_keys() {
-            if let Some(k) = scene.keys.get(&key.code) {
-                if k.mode == protocol::MODE_EFFECT {
-                    if let Some(effect) = scene.effects.get(&k.effect) {
-                        delays.insert(key.code, Self::calc_delay(&key, effect));
+        let mut delays = [0.0f32; 256];
+        let mut key_mode = [0xFFu8; 256]; // 0xFF = unmapped
+        let mut key_slot = [0u8; 256];
+        let mut key_color = [BLACK; 256];
+
+        for (&code, k) in &scene.keys {
+            let idx = code as usize;
+            key_mode[idx] = k.mode;
+            key_slot[idx] = k.effect;
+            key_color[idx] = k.color;
+        }
+        for key in layout::keys() {
+            let idx = key.code as usize;
+            if key_mode[idx] == protocol::MODE_EFFECT {
+                if let Some(effect) = scene.effects.get(&key_slot[idx]) {
+                    delays[idx] = Self::calc_delay(key, effect);
+                }
+            }
+        }
+
+        let mut alc_keys = scene.alc_keys;
+        if alc_keys.iter().all(|k| *k == Key::default()) && !scene.keys.is_empty() {
+            let mapping: &[(usize, &[u8])] = &[
+                (0, &[0x1D, 0x04, 0x1A, 0x29]),
+                (1, &[0x06, 0x0A, 0x2C, 0x0B]),
+                (2, &[0x38, 0x28, 0x4F, 0x58]),
+                (3, &[0x2C, 0x0B, 0x1A, 0x04]),
+                (4, &[0x4F, 0x59, 0x38, 0x58]),
+                (5, &[0x0B, 0x0A, 0x2C, 0x06]),
+            ];
+            let fallback = scene.keys.values().next().copied().unwrap_or_default();
+            for &(zid, candidates) in mapping {
+                if zid < 4 {
+                    if let Some(&k) = scene.keys.get(&(zid as u8)) {
+                        alc_keys[zid] = k;
+                        continue;
                     }
+                }
+                alc_keys[zid] = candidates
+                    .iter()
+                    .find_map(|c| scene.keys.get(c).copied())
+                    .unwrap_or(fallback);
+            }
+        }
+
+        let mut alc_delays = [0.0f32; 6];
+        for zid in 0..6 {
+            if alc_keys[zid].mode == protocol::MODE_EFFECT {
+                if let Some(effect) = scene.effects.get(&alc_keys[zid].effect) {
+                    alc_delays[zid] = Self::calc_delay(&ALC_ZONE_COORDS[zid], effect);
                 }
             }
         }
 
         Self {
             scene,
-            compiled_effects: compiled,
+            compiled_effects,
             delays,
+            key_mode,
+            key_slot,
+            key_color,
+            alc_keys,
+            alc_delays,
         }
     }
 
@@ -2383,51 +2768,105 @@ impl Simulator {
         signed_phase * (total as f32)
     }
 
+    #[inline]
+    fn eval_compiled(ce: &CompiledEffect, delay: f32, seconds: f32) -> (u8, u8, u8) {
+        let units = (seconds / TIME_UNIT) - delay;
+        if !units.is_finite() {
+            return BLACK;
+        }
+        let total = ce.total as f32;
+        let mut u_f = units.rem_euclid(total);
+        if u_f >= total || !u_f.is_finite() {
+            u_f = 0.0;
+        }
+
+        for &(t0, duration, value, slope) in &ce.segments {
+            let t1 = (t0 as f32) + (duration as f32);
+            if u_f < t1 {
+                let dt_f = (u_f - (t0 as f32)).max(0.0);
+                let r = ((value.0 as f32 + (slope.0 as f32) * dt_f) / 16.0)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                let g = ((value.1 as f32 + (slope.1 as f32) * dt_f) / 16.0)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                let b = ((value.2 as f32 + (slope.2 as f32) * dt_f) / 16.0)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                return (r, g, b);
+            }
+        }
+        if let Some(&(_, _, val, _)) = ce.segments.last() {
+            let r = ((val.0 >> 4).clamp(0, 255)) as u8;
+            let g = ((val.1 >> 4).clamp(0, 255)) as u8;
+            let b = ((val.2 >> 4).clamp(0, 255)) as u8;
+            return (r, g, b);
+        }
+        BLACK
+    }
+
+    #[inline]
     pub fn color(&self, code: u8, seconds: f32) -> (u8, u8, u8) {
-        let key = match self.scene.keys.get(&code) {
-            Some(k) => k,
-            None => return BLACK,
-        };
-
-        if key.mode == protocol::MODE_EFFECT {
-            if let Some(ce) = self.compiled_effects.get(&key.effect) {
-                let delay = self.delays.get(&code).copied().unwrap_or(0.0);
-                let units = (seconds / TIME_UNIT) - delay;
-                let total = ce.total as f32;
-                let u = ((units % total) + total) % total;
-                let u_u16 = u as u16;
-
-                for &(t0, duration, value, slope) in &ce.segments {
-                    if u_u16 < t0.saturating_add(duration) {
-                        let dt = (u_u16.saturating_sub(t0)) as i32;
-                        let r = (((value.0 + (slope.0 as i32) * dt) / 16).clamp(0, 255)) as u8;
-                        let g = (((value.1 + (slope.1 as i32) * dt) / 16).clamp(0, 255)) as u8;
-                        let b = (((value.2 + (slope.2 as i32) * dt) / 16).clamp(0, 255)) as u8;
-                        return (r, g, b);
-                    }
-                }
-                if let Some(&(_, _, val, _)) = ce.segments.last() {
-                    let r = ((val.0 / 16).clamp(0, 255)) as u8;
-                    let g = ((val.1 / 16).clamp(0, 255)) as u8;
-                    let b = ((val.2 / 16).clamp(0, 255)) as u8;
-                    return (r, g, b);
+        let idx = code as usize;
+        let mode = self.key_mode[idx];
+        if mode == 0xFF {
+            return BLACK;
+        }
+        if mode == protocol::MODE_EFFECT {
+            let slot = self.key_slot[idx] as usize;
+            if slot < protocol::MAX_EFFECT_SLOTS {
+                if let Some(ref ce) = self.compiled_effects[slot] {
+                    return Self::eval_compiled(ce, self.delays[idx], seconds);
                 }
             }
         }
-        key.color
+        self.key_color[idx]
     }
 
-    /// Render a complete universal RGB frame at timestamp `seconds`.
-    pub fn render_frame(&self, seconds: f32) -> RgbFrame {
-        let mut keys_rgb = HashMap::with_capacity(120);
+    #[inline]
+    fn eval_alc_zone(&self, zid: usize, seconds: f32) -> (u8, u8, u8) {
+        let k = &self.alc_keys[zid];
+        if k.mode == protocol::MODE_EFFECT {
+            let slot = k.effect as usize;
+            if slot < protocol::MAX_EFFECT_SLOTS {
+                if let Some(ref ce) = self.compiled_effects[slot] {
+                    return Self::eval_compiled(ce, self.alc_delays[zid], seconds);
+                }
+            }
+        }
+        k.color
+    }
+
+    /// Render the 6 ALC lightbar & logo zone colors at timestamp `seconds` with zero heap allocations.
+    #[inline]
+    pub fn render_alc_zones(&self, seconds: f32) -> [(u8, u8, u8); 6] {
+        [
+            self.eval_alc_zone(0, seconds),
+            self.eval_alc_zone(1, seconds),
+            self.eval_alc_zone(2, seconds),
+            self.eval_alc_zone(3, seconds),
+            self.eval_alc_zone(4, seconds),
+            self.eval_alc_zone(5, seconds),
+        ]
+    }
+
+    /// Render a complete universal RGB frame into an existing `RgbFrame`, reusing `out.keys`
+    /// capacity so repeated frame ticks perform zero heap allocations.
+    pub fn render_frame_into(&self, seconds: f32, out: &mut RgbFrame) {
+        let layout_keys = layout::keys();
+        out.keys.clear();
+        if out.keys.capacity() < layout_keys.len() {
+            out.keys.reserve(layout_keys.len() - out.keys.capacity());
+        }
+
         let mut sums = [(0u64, 0u64, 0u64); 3];
         let mut counts = [0u64; 3];
         let mut total_sum = (0u64, 0u64, 0u64);
         let mut total_count = 0u64;
 
-        for k in layout::keys() {
+        for k in layout_keys {
             let (r, g, b) = self.color(k.code, seconds);
-            keys_rgb.insert(k.code, (r, g, b));
+            out.keys.insert(k.code, (r, g, b));
 
             let (cx, _) = layout::normalized_center(k);
             let zone_idx = if cx < 1.0 / 3.0 {
@@ -2456,36 +2895,25 @@ impl Simulator {
             )
         };
 
-        let zones_3 = [
+        out.zones_3 = [
             avg(sums[0], counts[0]),
             avg(sums[1], counts[1]),
             avg(sums[2], counts[2]),
         ];
-        let average = avg(total_sum, total_count);
+        out.average = avg(total_sum, total_count);
+        out.alc_zones = self.render_alc_zones(seconds);
+    }
 
-        let alc_zone_color = |zid: u8, fallback: (u8, u8, u8)| -> (u8, u8, u8) {
-            if self.scene.keys.contains_key(&zid) {
-                self.color(zid, seconds)
-            } else {
-                fallback
-            }
+    /// Render a complete universal RGB frame at timestamp `seconds`.
+    pub fn render_frame(&self, seconds: f32) -> RgbFrame {
+        let mut frame = RgbFrame {
+            keys: HashMap::with_capacity(layout::keys().len()),
+            zones_3: [BLACK; 3],
+            alc_zones: [BLACK; 6],
+            average: BLACK,
         };
-
-        let alc_zones = [
-            alc_zone_color(0, zones_3[0]),
-            alc_zone_color(1, zones_3[1]),
-            alc_zone_color(2, zones_3[2]),
-            alc_zone_color(3, zones_3[1]),
-            alc_zone_color(4, zones_3[2]),
-            alc_zone_color(5, average),
-        ];
-
-        RgbFrame {
-            keys: keys_rgb,
-            zones_3,
-            alc_zones,
-            average,
-        }
+        self.render_frame_into(seconds, &mut frame);
+        frame
     }
 
     /// Render a 24-bit ANSI truecolor preview of the keyboard layout for terminals.

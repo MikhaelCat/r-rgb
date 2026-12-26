@@ -7,9 +7,11 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
+use std::thread;
+use std::time::Duration;
 
 use crate::backends::{BackendKind, Capabilities, DiscoveredDevice, HidEntry, RgbBackend};
-use crate::effects::{RgbFrame, Scene, Simulator};
+use crate::effects::{RgbFrame, Scene, Simulator, EFFECTS};
 use crate::settings::{parse_color, rgb_to_hsv, Settings};
 
 pub const QMK_RAW_USAGE_PAGE: u16 = 0xFF60;
@@ -74,15 +76,46 @@ pub fn match_entry(entry: &HidEntry) -> Option<DiscoveredDevice> {
             direct_frames: false,
             color: true,
             is_lightbar: false,
+            is_logo: false,
         },
         writable: entry.writable,
         meta: "rgb_matrix".to_string(),
     })
 }
 
+pub trait QmkViaWriter: Send {
+    fn send_packet(&mut self, pkt: &[u8; VIA_REPORT_LEN]) -> io::Result<()>;
+}
+
+pub fn write_hid_with_retry<W: Write>(writer: &mut W, buf: &[u8]) -> io::Result<()> {
+    for _ in 0..4 {
+        match writer.write_all(buf) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(3));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "QMK/VIA HID write timed out",
+    ))
+}
+
+impl QmkViaWriter for File {
+    fn send_packet(&mut self, pkt: &[u8; VIA_REPORT_LEN]) -> io::Result<()> {
+        // Linux hidraw expects a leading 0x00 report ID byte for unnumbered reports
+        let mut buf = [0u8; VIA_REPORT_LEN + 1];
+        buf[1..].copy_from_slice(pkt);
+        write_hid_with_retry(self, &buf)
+    }
+}
+
 pub struct QmkViaBackend {
-    file: File,
+    writer: Box<dyn QmkViaWriter>,
     info: DiscoveredDevice,
+    static_effect_set: bool,
 }
 
 impl QmkViaBackend {
@@ -92,14 +125,31 @@ impl QmkViaBackend {
             .write(true)
             .custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK)
             .open(&info.path)?;
-        Ok(Self { file, info })
+        Ok(Self::with_writer(info, Box::new(file)))
+    }
+
+    pub fn with_writer(info: DiscoveredDevice, writer: Box<dyn QmkViaWriter>) -> Self {
+        Self {
+            writer,
+            info,
+            static_effect_set: false,
+        }
     }
 
     fn send_packet(&mut self, pkt: [u8; VIA_REPORT_LEN]) -> io::Result<()> {
-        // Linux hidraw expects a leading 0x00 report ID byte for unnumbered reports
-        let mut buf = [0u8; VIA_REPORT_LEN + 1];
-        buf[1..].copy_from_slice(&pkt);
-        self.file.write_all(&buf)
+        self.writer.send_packet(&pkt)
+    }
+
+    fn unscale(rgb: (u8, u8, u8), brightness: f32) -> (u8, u8, u8) {
+        let b = brightness.clamp(0.0, 1.0);
+        if b <= 0.001 {
+            return (0, 0, 0);
+        }
+        (
+            ((rgb.0 as f32) / b).round().clamp(0.0, 255.0) as u8,
+            ((rgb.1 as f32) / b).round().clamp(0.0, 255.0) as u8,
+            ((rgb.2 as f32) / b).round().clamp(0.0, 255.0) as u8,
+        )
     }
 
     fn send_hsv_brightness_effect(
@@ -128,6 +178,7 @@ impl RgbBackend for QmkViaBackend {
 
     fn apply_scene(&mut self, scene: &Scene, settings: &Settings) -> io::Result<()> {
         if !settings.enabled {
+            self.static_effect_set = false;
             let _ = self.send_packet(via_set_value_packet(
                 VIA_CHANNEL_RGB_MATRIX,
                 VIA_VAL_BRIGHTNESS,
@@ -141,14 +192,26 @@ impl RgbBackend for QmkViaBackend {
             return Ok(());
         }
 
-        let rgb = if let Ok(c) = parse_color(&settings.color) {
-            c
+        let uses_color = EFFECTS
+            .iter()
+            .find(|e| e.id == settings.effect)
+            .map(|e| e.uses_color)
+            .unwrap_or(true);
+
+        let rgb = if uses_color {
+            if let Ok(c) = parse_color(&settings.color) {
+                c
+            } else {
+                let sim = Simulator::new(scene.clone());
+                Self::unscale(sim.render_frame(0.0).average, settings.brightness)
+            }
         } else {
             let sim = Simulator::new(scene.clone());
-            sim.render_frame(0.0).average
+            Self::unscale(sim.render_frame(0.0).average, settings.brightness)
         };
 
         let effect_id = map_effect_to_qmk_matrix(&settings.effect);
+        self.static_effect_set = effect_id == 1;
         let res = self.send_hsv_brightness_effect(
             VIA_CHANNEL_RGB_MATRIX,
             rgb,
@@ -172,6 +235,14 @@ impl RgbBackend for QmkViaBackend {
     }
 
     fn apply_frame(&mut self, frame: &RgbFrame) -> io::Result<()> {
+        if !self.static_effect_set {
+            self.send_packet(via_set_value_packet(
+                VIA_CHANNEL_RGB_MATRIX,
+                VIA_VAL_EFFECT,
+                &[1],
+            ))?;
+            self.static_effect_set = true;
+        }
         let (h, s, v) = rgb_to_hsv(frame.average);
         self.send_packet(via_set_value_packet(
             VIA_CHANNEL_RGB_MATRIX,

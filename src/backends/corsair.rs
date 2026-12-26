@@ -103,37 +103,54 @@ pub fn match_entry(entry: &HidEntry) -> Option<DiscoveredDevice> {
             direct_frames: true,
             color: true,
             is_lightbar: false,
+            is_logo: false,
         },
         writable: entry.writable,
         meta: if is_bragi { "bragi" } else { "legacy" }.to_string(),
     })
 }
 
+pub trait CorsairWriter: Send {
+    fn send_packet(&mut self, pkt: &[u8; CORSAIR_PACKET_LEN]) -> io::Result<()>;
+}
+
+impl CorsairWriter for File {
+    fn send_packet(&mut self, pkt: &[u8; CORSAIR_PACKET_LEN]) -> io::Result<()> {
+        let mut buf = [0u8; CORSAIR_PACKET_LEN + 1];
+        buf[1..].copy_from_slice(pkt);
+        self.write_all(&buf)
+    }
+}
+
 pub struct CorsairBackend {
-    file: File,
+    writer: Box<dyn CorsairWriter>,
     info: DiscoveredDevice,
     is_bragi: bool,
+    last_zones_3: Option<[(u8, u8, u8); 3]>,
 }
 
 impl CorsairBackend {
     pub fn open(info: DiscoveredDevice) -> io::Result<Self> {
-        let is_bragi = info.meta == "bragi";
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .custom_flags(libc::O_CLOEXEC)
             .open(&info.path)?;
-        Ok(Self {
-            file,
+        Ok(Self::with_writer(info, Box::new(file)))
+    }
+
+    pub fn with_writer(info: DiscoveredDevice, writer: Box<dyn CorsairWriter>) -> Self {
+        let is_bragi = info.meta == "bragi";
+        Self {
+            writer,
             info,
             is_bragi,
-        })
+            last_zones_3: None,
+        }
     }
 
     fn send(&mut self, pkt: [u8; CORSAIR_PACKET_LEN]) -> io::Result<()> {
-        let mut buf = [0u8; CORSAIR_PACKET_LEN + 1];
-        buf[1..].copy_from_slice(&pkt);
-        self.file.write_all(&buf)
+        self.writer.send_packet(&pkt)
     }
 }
 
@@ -151,6 +168,9 @@ impl RgbBackend for CorsairBackend {
     }
 
     fn apply_frame(&mut self, frame: &RgbFrame) -> io::Result<()> {
+        if self.last_zones_3 == Some(frame.zones_3) {
+            return Ok(());
+        }
         if self.is_bragi {
             let mut stream = [0u8; 57];
             for i in 0..19 {
@@ -159,7 +179,9 @@ impl RgbBackend for CorsairBackend {
                 stream[i * 3 + 1] = g;
                 stream[i * 3 + 2] = b;
             }
-            return self.send(bragi_write_packet(&stream));
+            self.send(bragi_write_packet(&stream))?;
+            self.last_zones_3 = Some(frame.zones_3);
+            return Ok(());
         }
 
         let mut r_ch = [0u8; 60];
@@ -174,6 +196,8 @@ impl RgbBackend for CorsairBackend {
         self.send(legacy_channel_packet(1, &r_ch))?;
         self.send(legacy_channel_packet(2, &g_ch))?;
         self.send(legacy_channel_packet(3, &b_ch))?;
-        self.send(legacy_commit_packet())
+        self.send(legacy_commit_packet())?;
+        self.last_zones_3 = Some(frame.zones_3);
+        Ok(())
     }
 }

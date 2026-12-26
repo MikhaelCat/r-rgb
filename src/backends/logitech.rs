@@ -10,7 +10,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::backends::{BackendKind, Capabilities, DiscoveredDevice, HidEntry, RgbBackend};
-use crate::effects::{RgbFrame, Scene, Simulator};
+use crate::effects::{RgbFrame, Scene, Simulator, EFFECTS};
 use crate::settings::{parse_color, Settings};
 
 pub const LOGITECH_VID: u16 = 0x046D;
@@ -74,7 +74,21 @@ pub fn rgb_effect_packet(
     rgb: (u8, u8, u8),
     speed_ms: u16,
 ) -> [u8; HIDPP_LONG_LEN] {
+    rgb_effect_packet_with_brightness(dev_idx, feature_idx, zone, effect, rgb, speed_ms, 100)
+}
+
+/// Build a Logitech RGB Effects (`0x8071` / `0x8070`) `SetZoneEffect` packet with explicit brightness percentage (`0..=100`).
+pub fn rgb_effect_packet_with_brightness(
+    dev_idx: u8,
+    feature_idx: u8,
+    zone: u8,
+    effect: u8,
+    rgb: (u8, u8, u8),
+    speed_ms: u16,
+    brightness_pct: u8,
+) -> [u8; HIDPP_LONG_LEN] {
     let s = speed_ms.to_be_bytes();
+    let bri = brightness_pct.min(100);
     match effect {
         // Fixed static: [zone, 0x01, R, G, B, 0x02]
         1 => build_hidpp_long(
@@ -88,14 +102,14 @@ pub fn rgb_effect_packet(
             dev_idx,
             feature_idx,
             0x11,
-            &[zone, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, s[0], s[1], 100],
+            &[zone, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, s[0], s[1], bri],
         ),
-        // Breathing: [zone, 0x02, R, G, B, speed_hi, speed_lo, 0x00, 100]
+        // Breathing: [zone, 0x02, R, G, B, speed_hi, speed_lo, 0x00, brightness_pct]
         3 => build_hidpp_long(
             dev_idx,
             feature_idx,
             0x11,
-            &[zone, 0x02, rgb.0, rgb.1, rgb.2, s[0], s[1], 0x00, 100],
+            &[zone, 0x02, rgb.0, rgb.1, rgb.2, s[0], s[1], 0x00, bri],
         ),
         // Off
         _ => build_hidpp_long(dev_idx, feature_idx, 0x11, &[zone, 0x00, 0, 0, 0, 0x00]),
@@ -144,14 +158,40 @@ pub fn match_entry(entry: &HidEntry) -> Option<DiscoveredDevice> {
             direct_frames: true,
             color: true,
             is_lightbar: false,
+            is_logo: false,
         },
         writable: entry.writable,
         meta: if is_g213 { "g213" } else { "hidpp" }.to_string(),
     })
 }
 
+pub trait LogitechWriter: Send {
+    fn send_report(&mut self, pkt: &[u8; HIDPP_LONG_LEN]) -> io::Result<()>;
+}
+
+impl LogitechWriter for File {
+    fn send_report(&mut self, pkt: &[u8; HIDPP_LONG_LEN]) -> io::Result<()> {
+        for _ in 0..4 {
+            match self.write_all(pkt) {
+                Ok(()) => {
+                    thread::sleep(Duration::from_millis(2));
+                    return Ok(());
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(3));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "HID++ write timed out",
+        ))
+    }
+}
+
 pub struct LogitechBackend {
-    file: File,
+    writer: Box<dyn LogitechWriter>,
     info: DiscoveredDevice,
     is_g213: bool,
     rgb_feature_idx: Option<u8>,
@@ -160,35 +200,55 @@ pub struct LogitechBackend {
 impl LogitechBackend {
     pub fn open(info: DiscoveredDevice) -> io::Result<Self> {
         let is_g213 = info.meta == "g213";
-        let file = OpenOptions::new()
+        let mut file = OpenOptions::new()
             .read(true)
             .write(true)
             .custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK)
             .open(&info.path)?;
 
-        let mut backend = Self {
-            file,
+        let rgb_feature_idx = if !is_g213 {
+            // Probe HID++ 2.0 RGB Effects feature (0x8071 first, then 0x8070)
+            Self::query_feature(&mut file, 0x8071)
+                .or_else(|| Self::query_feature(&mut file, 0x8070))
+        } else {
+            None
+        };
+        Ok(Self::with_writer(
             info,
             is_g213,
-            rgb_feature_idx: None,
-        };
-        if !is_g213 {
-            // Probe HID++ 2.0 RGB Effects feature (0x8071 first, then 0x8070)
-            backend.rgb_feature_idx = backend
-                .query_feature(0x8071)
-                .or_else(|| backend.query_feature(0x8070));
-        }
-        Ok(backend)
+            rgb_feature_idx,
+            Box::new(file),
+        ))
     }
 
-    fn query_feature(&mut self, feature_id: u16) -> Option<u8> {
+    pub fn with_writer(
+        info: DiscoveredDevice,
+        is_g213: bool,
+        rgb_feature_idx: Option<u8>,
+        writer: Box<dyn LogitechWriter>,
+    ) -> Self {
+        Self {
+            writer,
+            info,
+            is_g213,
+            rgb_feature_idx,
+        }
+    }
+
+    fn query_feature(file: &mut File, feature_id: u16) -> Option<u8> {
         let req = feature_lookup_packet(0xFF, feature_id);
-        self.file.write_all(&req).ok()?;
+        file.write_all(&req).ok()?;
         let mut resp = [0u8; 64];
         for _ in 0..8 {
             thread::sleep(Duration::from_millis(5));
-            if let Ok(n) = self.file.read(&mut resp) {
-                if n >= 5 && resp[0] == HIDPP_LONG_REPORT_ID && resp[2] == 0x00 && resp[4] != 0 {
+            if let Ok(n) = file.read(&mut resp) {
+                if n >= 5
+                    && (resp[0] == HIDPP_LONG_REPORT_ID || resp[0] == 0x10)
+                    && resp[1] == 0xFF
+                    && resp[2] == 0x00
+                    && resp[3] == 0x01
+                    && resp[4] != 0
+                {
                     return Some(resp[4]);
                 }
             }
@@ -197,9 +257,7 @@ impl LogitechBackend {
     }
 
     fn send(&mut self, pkt: [u8; HIDPP_LONG_LEN]) -> io::Result<()> {
-        self.file.write_all(&pkt)?;
-        thread::sleep(Duration::from_millis(2));
-        Ok(())
+        self.writer.send_report(&pkt)
     }
 
     fn scale(rgb: (u8, u8, u8), brightness: f32) -> (u8, u8, u8) {
@@ -210,6 +268,18 @@ impl LogitechBackend {
             (rgb.2 as f32 * b).round() as u8,
         )
     }
+
+    fn unscale(rgb: (u8, u8, u8), brightness: f32) -> (u8, u8, u8) {
+        let b = brightness.clamp(0.0, 1.0);
+        if b <= 0.001 {
+            return (0, 0, 0);
+        }
+        (
+            ((rgb.0 as f32) / b).round().clamp(0.0, 255.0) as u8,
+            ((rgb.1 as f32) / b).round().clamp(0.0, 255.0) as u8,
+            ((rgb.2 as f32) / b).round().clamp(0.0, 255.0) as u8,
+        )
+    }
 }
 
 impl RgbBackend for LogitechBackend {
@@ -218,14 +288,6 @@ impl RgbBackend for LogitechBackend {
     }
 
     fn apply_scene(&mut self, scene: &Scene, settings: &Settings) -> io::Result<()> {
-        let rgb = if !settings.enabled {
-            (0, 0, 0)
-        } else if let Ok(c) = parse_color(&settings.color) {
-            Self::scale(c, settings.brightness)
-        } else {
-            Simulator::new(scene.clone()).render_frame(0.0).average
-        };
-
         if self.is_g213 {
             let sim = Simulator::new(scene.clone());
             let frame = sim.render_frame(0.0);
@@ -251,7 +313,49 @@ impl RgbBackend for LogitechBackend {
                 _ => 1,
             }
         };
-        self.send(rgb_effect_packet(0xFF, feat, 0x00, eff_code, rgb, speed_ms))
+
+        let uses_color = EFFECTS
+            .iter()
+            .find(|e| e.id == settings.effect)
+            .map(|e| e.uses_color)
+            .unwrap_or(true);
+
+        let bri_pct = if settings.enabled {
+            (settings.brightness.clamp(0.0, 1.0) * 100.0).round() as u8
+        } else {
+            0
+        };
+
+        let rgb = if !settings.enabled {
+            (0, 0, 0)
+        } else if uses_color {
+            if let Ok(c) = parse_color(&settings.color) {
+                if eff_code == 1 {
+                    Self::scale(c, settings.brightness)
+                } else {
+                    // Cycle/Breathing apply hardware brightness_pct directly.
+                    c
+                }
+            } else {
+                let avg = Simulator::new(scene.clone()).render_frame(0.0).average;
+                if eff_code == 1 {
+                    avg
+                } else {
+                    Self::unscale(avg, settings.brightness)
+                }
+            }
+        } else {
+            let avg = Simulator::new(scene.clone()).render_frame(0.0).average;
+            if eff_code == 1 {
+                avg
+            } else {
+                Self::unscale(avg, settings.brightness)
+            }
+        };
+
+        self.send(rgb_effect_packet_with_brightness(
+            0xFF, feat, 0x00, eff_code, rgb, speed_ms, bri_pct,
+        ))
     }
 
     fn apply_frame(&mut self, frame: &RgbFrame) -> io::Result<()> {

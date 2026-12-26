@@ -17,7 +17,13 @@ fn read_bounded_string(path: &Path) -> Option<String> {
         return None;
     }
     let mut buf = String::new();
-    file.take(MAX_CONFIG_BYTES).read_to_string(&mut buf).ok()?;
+    let n = file
+        .take(MAX_CONFIG_BYTES + 1)
+        .read_to_string(&mut buf)
+        .ok()?;
+    if (n as u64) > MAX_CONFIG_BYTES {
+        return None;
+    }
     Some(buf)
 }
 
@@ -66,8 +72,20 @@ pub struct Settings {
     pub independent_zones: bool,
     #[serde(default = "default_true")]
     pub lightbar_enabled: bool,
+    #[serde(default = "default_true")]
+    pub logo_enabled: bool,
     #[serde(default)]
     pub bar_color: Option<String>,
+    /// Independent keyboard brightness scale (`0.0..=1.0`, `0.0` turns keyboard keys off)
+    #[serde(default = "default_one")]
+    pub kbd_brightness: f32,
+    /// Independent secondary lightbar & logo brightness scale (`0.0..=1.0`, `0.0` turns both off)
+    #[serde(default = "default_one")]
+    pub bar_brightness: f32,
+    /// Legacy brightness balance between primary keyboard (`< 0`) and
+    /// secondary lightbar/logo zones (`> 0`) in `-1.0..=1.0`.
+    #[serde(default)]
+    pub zone_balance: f32,
     /// Optional backend filter (e.g. "steelseries", "msi-3zone", "razer", "qmk-via", "openrgb", "sysfs")
     #[serde(default)]
     pub backend: Option<String>,
@@ -123,7 +141,11 @@ impl Default for Settings {
             wave_size: 0.5,
             independent_zones: false,
             lightbar_enabled: true,
+            logo_enabled: true,
             bar_color: None,
+            kbd_brightness: 1.0,
+            bar_brightness: 1.0,
+            zone_balance: 0.0,
             backend: None,
             openrgb_host: default_openrgb_host(),
             fps: default_fps(),
@@ -150,8 +172,37 @@ impl Settings {
         }
         self.wave_size = self.wave_size.clamp(0.0, 1.0);
 
+        if !self.kbd_brightness.is_finite() {
+            self.kbd_brightness = 1.0;
+        }
+        self.kbd_brightness = self.kbd_brightness.clamp(0.0, 1.0);
+
+        if !self.bar_brightness.is_finite() {
+            self.bar_brightness = 1.0;
+        }
+        self.bar_brightness = self.bar_brightness.clamp(0.0, 1.0);
+
+        if !self.zone_balance.is_finite() {
+            self.zone_balance = 0.0;
+        }
+        self.zone_balance = self.zone_balance.clamp(-1.0, 1.0);
+
         if !DIRECTIONS.contains(&self.direction.as_str()) {
             self.direction = default_direction();
+        }
+        if !crate::effects::EFFECTS.iter().any(|e| e.id == self.effect) {
+            self.effect = default_effect();
+        }
+        if parse_color(&self.color).is_err() {
+            self.color = default_color();
+        }
+        if parse_color(&self.highlight).is_err() {
+            self.highlight = default_highlight();
+        }
+        if let Some(ref bc) = self.bar_color {
+            if parse_color(bc).is_err() {
+                self.bar_color = None;
+            }
         }
         if self.fps == 0 || self.fps > 120 {
             self.fps = default_fps();
@@ -159,6 +210,246 @@ impl Settings {
         if self.openrgb_host.trim().is_empty() {
             self.openrgb_host = default_openrgb_host();
         }
+    }
+
+    /// Returns `true` if two `Settings` produce identical primary keyboard output.
+    pub fn kbd_effective_eq(&self, other: &Self) -> bool {
+        if self.backend != other.backend
+            || self.openrgb_host != other.openrgb_host
+            || self.include_all_openrgb != other.include_all_openrgb
+        {
+            return false;
+        }
+        let self_b = self.zoned_brightness().0;
+        let other_b = other.zoned_brightness().0;
+        let self_on = self.enabled && self_b > 0.001;
+        let other_on = other.enabled && other_b > 0.001;
+        if !self_on && !other_on {
+            return true;
+        }
+        if self_on != other_on {
+            return false;
+        }
+        let q_b_self = (self_b * 1000.0).round() as i32;
+        let q_b_other = (other_b * 1000.0).round() as i32;
+        let q_spd_self = if self.speed.is_finite() {
+            (self.speed.clamp(0.0, 1.0) * 1000.0).round() as i32
+        } else {
+            500
+        };
+        let q_spd_other = if other.speed.is_finite() {
+            (other.speed.clamp(0.0, 1.0) * 1000.0).round() as i32
+        } else {
+            500
+        };
+        let q_ws_self = if self.wave_size.is_finite() {
+            (self.wave_size.clamp(0.0, 1.0) * 1000.0).round() as i32
+        } else {
+            500
+        };
+        let q_ws_other = if other.wave_size.is_finite() {
+            (other.wave_size.clamp(0.0, 1.0) * 1000.0).round() as i32
+        } else {
+            500
+        };
+        q_b_self == q_b_other
+            && self.effect == other.effect
+            && self.color == other.color
+            && self.highlight == other.highlight
+            && q_spd_self == q_spd_other
+            && self.direction == other.direction
+            && q_ws_self == q_ws_other
+    }
+
+    /// Returns `true` if two `Settings` produce identical secondary (lightbar & logo) output.
+    pub fn secondary_effective_eq(&self, other: &Self) -> bool {
+        if self.backend != other.backend
+            || self.openrgb_host != other.openrgb_host
+            || self.include_all_openrgb != other.include_all_openrgb
+        {
+            return false;
+        }
+        let self_b = self.zoned_brightness().1;
+        let other_b = other.zoned_brightness().1;
+        let self_off =
+            !self.enabled || self_b <= 0.001 || (!self.lightbar_enabled && !self.logo_enabled);
+        let other_off =
+            !other.enabled || other_b <= 0.001 || (!other.lightbar_enabled && !other.logo_enabled);
+        if self_off && other_off {
+            return true;
+        }
+        if self_off != other_off {
+            return false;
+        }
+        let q_b_self = (self_b * 1000.0).round() as i32;
+        let q_b_other = (other_b * 1000.0).round() as i32;
+        if self.lightbar_enabled != other.lightbar_enabled
+            || self.logo_enabled != other.logo_enabled
+            || self.independent_zones != other.independent_zones
+            || q_b_self != q_b_other
+        {
+            return false;
+        }
+        if self.independent_zones {
+            let self_bar = self.bar_color.as_deref().unwrap_or(&self.color);
+            let other_bar = other.bar_color.as_deref().unwrap_or(&other.color);
+            self_bar == other_bar
+        } else {
+            let q_spd_self = if self.speed.is_finite() {
+                (self.speed.clamp(0.0, 1.0) * 1000.0).round() as i32
+            } else {
+                500
+            };
+            let q_spd_other = if other.speed.is_finite() {
+                (other.speed.clamp(0.0, 1.0) * 1000.0).round() as i32
+            } else {
+                500
+            };
+            let q_ws_self = if self.wave_size.is_finite() {
+                (self.wave_size.clamp(0.0, 1.0) * 1000.0).round() as i32
+            } else {
+                500
+            };
+            let q_ws_other = if other.wave_size.is_finite() {
+                (other.wave_size.clamp(0.0, 1.0) * 1000.0).round() as i32
+            } else {
+                500
+            };
+            self.effect == other.effect
+                && self.color == other.color
+                && q_spd_self == q_spd_other
+                && self.direction == other.direction
+                && q_ws_self == q_ws_other
+        }
+    }
+
+    /// Deterministic 64-bit FNV-1a hash of the keyboard-effective fields (consistent with `kbd_effective_eq`).
+    pub fn kbd_state_hash(&self) -> u64 {
+        const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+        const FNV_PRIME: u64 = 0x100000001b3;
+
+        let mut h = FNV_OFFSET;
+        let feed_bytes = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= b as u64;
+                *h = h.wrapping_mul(FNV_PRIME);
+            }
+        };
+        let feed_str = |h: &mut u64, s: &str| {
+            feed_bytes(h, &(s.len() as u32).to_le_bytes());
+            feed_bytes(h, s.as_bytes());
+        };
+
+        match &self.backend {
+            Some(b) => {
+                feed_bytes(&mut h, &[1]);
+                feed_str(&mut h, b);
+            }
+            None => feed_bytes(&mut h, &[0]),
+        }
+        feed_str(&mut h, &self.openrgb_host);
+        feed_bytes(&mut h, &[self.include_all_openrgb as u8]);
+
+        let b = self.zoned_brightness().0;
+        let on = self.enabled && b > 0.001;
+        feed_bytes(&mut h, &[on as u8]);
+        if !on {
+            return h;
+        }
+
+        let q_b = (b * 1000.0).round() as i32;
+        let q_spd = if self.speed.is_finite() {
+            (self.speed.clamp(0.0, 1.0) * 1000.0).round() as i32
+        } else {
+            500
+        };
+        let q_ws = if self.wave_size.is_finite() {
+            (self.wave_size.clamp(0.0, 1.0) * 1000.0).round() as i32
+        } else {
+            500
+        };
+
+        feed_bytes(&mut h, &q_b.to_le_bytes());
+        feed_str(&mut h, &self.effect);
+        feed_str(&mut h, &self.color);
+        feed_str(&mut h, &self.highlight);
+        feed_bytes(&mut h, &q_spd.to_le_bytes());
+        feed_str(&mut h, &self.direction);
+        feed_bytes(&mut h, &q_ws.to_le_bytes());
+        h
+    }
+
+    /// Relative `(keyboard_factor, secondary_factor)` multipliers in `0.0..=1.0`
+    /// combining `kbd_brightness` / `bar_brightness` with `zone_balance`.
+    pub fn zoned_relative_factors(&self) -> (f32, f32) {
+        let kbd = if self.kbd_brightness.is_finite() {
+            self.kbd_brightness.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let bar = if self.bar_brightness.is_finite() {
+            self.bar_brightness.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let bal = if self.zone_balance.is_finite() {
+            self.zone_balance.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let (bk, bs) = if bal < 0.0 {
+            ((1.0 + bal).clamp(0.0, 1.0), 1.0)
+        } else {
+            (1.0, (1.0 - bal).clamp(0.0, 1.0))
+        };
+        (kbd * bk, bar * bs)
+    }
+
+    /// Effective `(keyboard_brightness, secondary_brightness)` multipliers in `0.0..=1.0`.
+    pub fn zoned_brightness(&self) -> (f32, f32) {
+        let b = if self.enabled && self.brightness.is_finite() {
+            self.brightness.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let (km, sm) = self.zoned_relative_factors();
+        (b * km, b * sm)
+    }
+
+    /// True if secondary zone overrides (`independent_zones`, zone power toggles,
+    /// per-zone brightness sliders, or `zone_balance`) require split scene compilation.
+    pub fn has_zoned_override(&self) -> bool {
+        let (km, sm) = self.zoned_relative_factors();
+        self.independent_zones
+            || !self.lightbar_enabled
+            || !self.logo_enabled
+            || (km - 1.0).abs() > 0.005
+            || (sm - 1.0).abs() > 0.005
+    }
+
+    /// Build `(keyboard_settings, secondary_settings)` with per-zone brightness,
+    /// zero-off disabling, and `independent_zones` applied.
+    pub fn split_zoned(&self) -> (Settings, Settings) {
+        let (kbd_b, sec_b) = self.zoned_brightness();
+        let mut kb = self.clone();
+        if kbd_b <= 0.001 {
+            kb.enabled = false;
+            kb.brightness = 0.0;
+        } else {
+            kb.brightness = kbd_b;
+        }
+        let mut bar = self.clone();
+        if sec_b <= 0.001 {
+            bar.enabled = false;
+            bar.brightness = 0.0;
+        } else {
+            bar.brightness = sec_b;
+        }
+        if self.independent_zones {
+            bar.effect = "static".to_string();
+            bar.color = self.bar_color.clone().unwrap_or_else(|| self.color.clone());
+        }
+        (kb, bar)
     }
 }
 
@@ -170,7 +461,10 @@ pub fn parse_color(value: &str) -> Result<(u8, u8, u8), String> {
         return Ok(rgb);
     }
 
-    let s = lower.trim_start_matches('#').trim_start_matches("0x");
+    let s = lower
+        .strip_prefix('#')
+        .or_else(|| lower.strip_prefix("0x"))
+        .unwrap_or(&lower);
     if s.len() == 3 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
         let b = s.as_bytes();
         let r =
@@ -253,7 +547,7 @@ pub fn default_profiles_path() -> PathBuf {
     config_dir().join("profiles.json")
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppData {
     #[serde(default)]
     pub profiles: std::collections::HashMap<String, Settings>,
@@ -261,6 +555,16 @@ pub struct AppData {
     pub favorites: Vec<String>,
     #[serde(default = "default_language")]
     pub language: String,
+}
+
+impl Default for AppData {
+    fn default() -> Self {
+        Self {
+            profiles: std::collections::HashMap::new(),
+            favorites: Vec::new(),
+            language: default_language(),
+        }
+    }
 }
 
 fn default_language() -> String {
@@ -281,6 +585,12 @@ pub fn load_app_data<P: AsRef<Path>>(path: P) -> AppData {
 }
 
 fn atomic_write(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    if (content.len() as u64) > MAX_CONFIG_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Config data exceeds 1 MiB safety limit",
+        ));
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -288,8 +598,9 @@ fn atomic_write(path: &Path, content: &[u8]) -> std::io::Result<()> {
     let pid = std::process::id();
 
     let mut chosen = None;
-    for attempt in 0..16u32 {
-        let tmp_name = format!(".{}.tmp.{}.{}", base_name, pid, attempt);
+    for _ in 0..16u32 {
+        let nonce: u32 = rand::random();
+        let tmp_name = format!(".{}.tmp.{}.{:08x}", base_name, pid, nonce);
         let tmp_path = path.with_file_name(tmp_name);
         match OpenOptions::new()
             .write(true)
@@ -320,6 +631,11 @@ fn atomic_write(path: &Path, content: &[u8]) -> std::io::Result<()> {
     if let Err(e) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(e);
+    }
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
     }
     Ok(())
 }
@@ -362,34 +678,82 @@ pub fn load<P: AsRef<Path>>(path: P) -> Settings {
 }
 
 pub fn latest_user_settings() -> Option<Settings> {
+    use std::os::unix::fs::MetadataExt;
+
     let mut home_dirs: Vec<PathBuf> = fs::read_dir("/home")
         .map(|entries| entries.filter_map(|e| e.ok().map(|e| e.path())).collect())
         .unwrap_or_default();
     home_dirs.push(PathBuf::from("/root"));
 
+    let now = std::time::SystemTime::now();
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    let is_root = unsafe { libc::geteuid() } == 0;
     let mut newest_time = std::time::SystemTime::UNIX_EPOCH;
     let mut newest_settings = None;
 
     for home in home_dirs {
+        let home_uid = fs::symlink_metadata(&home).ok().map(|m| m.uid());
         for sub in &["rrgb", "keyglow"] {
             let conf = home.join(".config").join(sub).join("settings.json");
-            if let Ok(meta) = fs::metadata(&conf) {
-                if let Ok(mtime) = meta.modified() {
-                    if mtime >= newest_time {
-                        if let Some(data) = read_bounded_string(&conf) {
-                            if let Ok(mut s) = serde_json::from_str::<Settings>(&data) {
-                                s.sanitize();
-                                newest_time = mtime;
-                                newest_settings = Some(s);
-                            }
-                        }
+            let file = match OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&conf)
+            {
+                Ok(f) => f,
+                Err(_) => continue,
+            };
+            let meta = match file.metadata() {
+                Ok(m) if m.is_file() && m.len() <= MAX_CONFIG_BYTES => m,
+                _ => continue,
+            };
+            // In root restore context: reject symlinks/wrong-owner/group-or-world-writable files
+            if is_root {
+                if let Some(expected_uid) = home_uid {
+                    if meta.uid() != expected_uid && meta.uid() != 0 {
+                        continue;
                     }
                 }
+                if (meta.mode() & 0o022) != 0 {
+                    continue;
+                }
+            }
+            let mtime = match meta.modified() {
+                Ok(t) => t.min(now),
+                Err(_) => continue,
+            };
+            if mtime < newest_time {
+                continue;
+            }
+            let mut data = String::new();
+            if file
+                .take(MAX_CONFIG_BYTES + 1)
+                .read_to_string(&mut data)
+                .is_err()
+                || (data.len() as u64) > MAX_CONFIG_BYTES
+            {
+                continue;
+            }
+            if let Ok(mut s) = serde_json::from_str::<Settings>(&data) {
+                s.sanitize();
+                // Prevent untrusted user configs from triggering root SSRF via openrgb_host
+                if is_root && !is_loopback_host(&s.openrgb_host) {
+                    s.openrgb_host = default_openrgb_host();
+                }
+                newest_time = mtime;
+                newest_settings = Some(s);
             }
         }
     }
 
     newest_settings
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    trimmed.starts_with("127.0.0.1:")
+        || trimmed.starts_with("[::1]:")
+        || trimmed.starts_with("localhost:")
 }
 
 pub fn save<P: AsRef<Path>>(settings: &Settings, path: P) -> std::io::Result<()> {

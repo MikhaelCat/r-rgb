@@ -27,8 +27,11 @@ extern "C" fn handle_sigint(_sig: libc::c_int) {
 /// `re` and `im` must have the same power-of-two length.
 pub fn fft_in_place(re: &mut [f32], im: &mut [f32]) {
     let n = re.len();
-    debug_assert_eq!(n, im.len());
-    debug_assert!(n.is_power_of_two());
+    assert_eq!(n, im.len(), "FFT real and imaginary buffers must match");
+    assert!(
+        n.is_power_of_two() && n > 0,
+        "FFT length must be a positive power of two"
+    );
 
     // Bit-reversal permutation
     let mut j = 0usize;
@@ -78,48 +81,68 @@ pub fn fft_in_place(re: &mut [f32], im: &mut [f32]) {
     }
 }
 
+struct FftTables {
+    hann: [f32; FFT_SIZE],
+    band_ranges: [(usize, usize, f32); NUM_BANDS],
+}
+
+fn fft_tables() -> &'static FftTables {
+    static TABLES: std::sync::OnceLock<FftTables> = std::sync::OnceLock::new();
+    TABLES.get_or_init(|| {
+        let mut hann = [0.0f32; FFT_SIZE];
+        let denom = (FFT_SIZE - 1) as f32;
+        for (i, slot) in hann.iter_mut().enumerate() {
+            *slot = 0.5 * (1.0 - (2.0 * PI * i as f32 / denom).cos());
+        }
+
+        let half = FFT_SIZE / 2;
+        let bin_hz = SAMPLE_RATE / (FFT_SIZE as f32);
+        let f_min: f32 = 45.0;
+        let f_max: f32 = 10_000.0;
+        let log_ratio = (f_max / f_min).ln();
+
+        let mut band_ranges = [(1usize, 2usize, 1.0f32); NUM_BANDS];
+        for (b, slot) in band_ranges.iter_mut().enumerate() {
+            let f0 = f_min * (log_ratio * (b as f32 / NUM_BANDS as f32)).exp();
+            let f1 = f_min * (log_ratio * ((b + 1) as f32 / NUM_BANDS as f32)).exp();
+            let b0 = ((f0 / bin_hz).floor() as usize).clamp(1, half - 1);
+            let b1 = ((f1 / bin_hz).ceil() as usize).clamp(b0 + 1, half);
+            let tilt = 1.0 + (b as f32) * 0.18;
+            *slot = (b0, b1, tilt);
+        }
+
+        FftTables { hann, band_ranges }
+    })
+}
+
 /// Compute 16 logarithmically-spaced frequency band magnitudes from `FFT_SIZE` PCM samples.
 pub fn compute_spectrum_bands(samples: &[f32; FFT_SIZE]) -> [f32; NUM_BANDS] {
+    let tables = fft_tables();
     let mut re = [0.0f32; FFT_SIZE];
     let mut im = [0.0f32; FFT_SIZE];
 
-    // Apply Hann window to minimize spectral leakage
-    let denom = (FFT_SIZE - 1) as f32;
     for i in 0..FFT_SIZE {
-        let window = 0.5 * (1.0 - (2.0 * PI * i as f32 / denom).cos());
-        re[i] = samples[i] * window;
+        re[i] = samples[i] * tables.hann[i];
     }
 
     fft_in_place(&mut re, &mut im);
 
     let half = FFT_SIZE / 2;
-    let bin_hz = SAMPLE_RATE / (FFT_SIZE as f32);
+    let inv_half = 1.0 / (half as f32);
     let mut magnitudes = [0.0f32; FFT_SIZE / 2];
     for k in 1..half {
-        magnitudes[k] = (re[k] * re[k] + im[k] * im[k]).sqrt() / (half as f32);
+        magnitudes[k] = (re[k] * re[k] + im[k] * im[k]).sqrt() * inv_half;
     }
 
-    // Logarithmic frequency boundaries from 45 Hz (sub-bass) to 10,000 Hz (air)
-    let f_min: f32 = 45.0;
-    let f_max: f32 = 10_000.0;
-    let log_ratio = (f_max / f_min).ln();
-
     let mut bands = [0.0f32; NUM_BANDS];
-    for (b, band) in bands.iter_mut().enumerate() {
-        let f0 = f_min * (log_ratio * (b as f32 / NUM_BANDS as f32)).exp();
-        let f1 = f_min * (log_ratio * ((b + 1) as f32 / NUM_BANDS as f32)).exp();
-        let b0 = ((f0 / bin_hz).floor() as usize).clamp(1, half - 1);
-        let b1 = ((f1 / bin_hz).ceil() as usize).clamp(b0 + 1, half);
-
+    for (b, &(b0, b1, tilt)) in tables.band_ranges.iter().enumerate() {
         let mut peak = 0.0f32;
         for &m in &magnitudes[b0..b1] {
             if m > peak {
                 peak = m;
             }
         }
-        // Slight tilt compensation for high frequencies
-        let tilt = 1.0 + (b as f32) * 0.18;
-        *band = peak * tilt;
+        bands[b] = peak * tilt;
     }
 
     bands
@@ -150,6 +173,7 @@ pub struct AudioVisualizer {
     running: Arc<AtomicBool>,
     bands: Arc<Mutex<[f32; NUM_BANDS]>>,
     available: Arc<AtomicBool>,
+    active_child: Arc<Mutex<Option<Child>>>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
@@ -171,6 +195,7 @@ impl AudioVisualizer {
             running: Arc::new(AtomicBool::new(false)),
             bands: Arc::new(Mutex::new([0.0; NUM_BANDS])),
             available: Arc::new(AtomicBool::new(true)),
+            active_child: Arc::new(Mutex::new(None)),
             worker: None,
         }
     }
@@ -192,14 +217,23 @@ impl AudioVisualizer {
         let running = self.running.clone();
         let bands = self.bands.clone();
         let available = self.available.clone();
+        let active_child = self.active_child.clone();
 
         self.worker = Some(thread::spawn(move || {
-            Self::capture_loop(running, bands, available);
+            Self::capture_loop(running, bands, available, active_child);
         }));
     }
 
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::SeqCst);
+        // Kill the active recorder FIRST so `stdout.read_exact()` unblocks immediately
+        // instead of hanging `worker.join()` forever on a stalled PipeWire/PulseAudio sink!
+        if let Ok(mut guard) = self.active_child.lock() {
+            if let Some(mut child) = guard.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
         if let Some(w) = self.worker.take() {
             let _ = w.join();
         }
@@ -217,6 +251,7 @@ impl AudioVisualizer {
         if output.status.success() {
             let sink = String::from_utf8_lossy(&output.stdout).trim().to_string();
             let valid = !sink.is_empty()
+                && !sink.starts_with('-')
                 && sink.len() <= 256
                 && sink
                     .bytes()
@@ -228,46 +263,53 @@ impl AudioVisualizer {
         None
     }
 
-    fn spawn_recorder(source: Option<&str>) -> Option<Child> {
-        let mut cmd = Command::new("pw-record");
-        if let Some(src) = source {
-            cmd.args(["--target", src]);
-        }
-        cmd.args(["--rate", "22050", "--channels", "1", "--format", "s16", "-"]);
-        cmd.stdin(Stdio::null());
-        cmd.stdout(Stdio::piped());
-        cmd.stderr(Stdio::null());
+    fn spawn_recorder(source: Option<&str>, prefer_parec: bool) -> Option<Child> {
+        let spawn_pw = || {
+            let mut cmd = Command::new("pw-record");
+            if let Some(src) = source {
+                cmd.arg(format!("--target={}", src));
+            }
+            cmd.args(["--rate", "22050", "--channels", "1", "--format", "s16", "-"]);
+            cmd.stdin(Stdio::null());
+            cmd.stdout(Stdio::piped());
+            cmd.stderr(Stdio::null());
+            cmd.spawn().ok()
+        };
+        let spawn_pa = || {
+            let mut cmd = Command::new("parec");
+            if let Some(src) = source {
+                cmd.arg(format!("--device={}", src));
+            } else {
+                cmd.arg("--device=@DEFAULT_MONITOR@");
+            }
+            cmd.args(["--rate=22050", "--channels=1", "--format=s16le"]);
+            cmd.stdin(Stdio::null());
+            cmd.stdout(Stdio::piped());
+            cmd.stderr(Stdio::null());
+            cmd.spawn().ok()
+        };
 
-        if let Ok(child) = cmd.spawn() {
-            return Some(child);
-        }
-
-        let mut cmd = Command::new("parec");
-        if let Some(src) = source {
-            cmd.args(["-d", src]);
+        if prefer_parec {
+            spawn_pa().or_else(spawn_pw)
         } else {
-            cmd.args(["-d", "@DEFAULT_MONITOR@"]);
+            spawn_pw().or_else(spawn_pa)
         }
-        cmd.args(["--rate=22050", "--channels=1", "--format=s16le"]);
-        cmd.stdin(Stdio::null());
-        cmd.stdout(Stdio::piped());
-        cmd.stderr(Stdio::null());
-
-        cmd.spawn().ok()
     }
 
     fn capture_loop(
         running: Arc<AtomicBool>,
         bands_lock: Arc<Mutex<[f32; NUM_BANDS]>>,
         available: Arc<AtomicBool>,
+        active_child: Arc<Mutex<Option<Child>>>,
     ) {
         let mut buf = [0u8; FFT_SIZE * 2];
         let mut decay_bands = [0.0f32; NUM_BANDS];
         let mut agc_peak = 0.08f32;
+        let mut prefer_parec = false;
 
         while running.load(Ordering::SeqCst) {
             let monitor = Self::get_monitor_source();
-            let mut child = match Self::spawn_recorder(monitor.as_deref()) {
+            let mut child = match Self::spawn_recorder(monitor.as_deref(), prefer_parec) {
                 Some(c) => c,
                 None => {
                     available.store(false, Ordering::SeqCst);
@@ -280,16 +322,27 @@ impl AudioVisualizer {
                 None => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    thread::sleep(Duration::from_millis(500));
+                    prefer_parec = !prefer_parec;
+                    thread::sleep(Duration::from_millis(250));
                     continue;
                 }
             };
 
+            if let Ok(mut guard) = active_child.lock() {
+                if !running.load(Ordering::SeqCst) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                }
+                *guard = Some(child);
+            }
+
+            let mut got_frames = 0usize;
             while running.load(Ordering::SeqCst) {
                 if stdout.read_exact(&mut buf).is_err() {
-                    // Stream ended or recorder restarted — break to respawn cleanly
                     break;
                 }
+                got_frames += 1;
 
                 let mut raw_samples = [0.0f32; FFT_SIZE];
                 for i in 0..FFT_SIZE {
@@ -309,9 +362,7 @@ impl AudioVisualizer {
 
                 for (b, &raw) in raw_bands.iter().enumerate() {
                     let norm = (raw / agc_peak).clamp(0.0, 1.0);
-                    // Noise gate for near-silent frames
                     let gated = if norm < 0.04 { 0.0 } else { norm };
-                    // Fast attack, smooth exponential release
                     if gated >= decay_bands[b] {
                         decay_bands[b] = decay_bands[b] * 0.25 + gated * 0.75;
                     } else {
@@ -324,19 +375,38 @@ impl AudioVisualizer {
                 }
             }
 
-            let _ = child.kill();
-            let _ = child.wait();
+            if let Ok(mut guard) = active_child.lock() {
+                if let Some(mut child) = guard.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+
+            if got_frames == 0 {
+                // Recorder exited before producing any audio — toggle pw-record <-> parec
+                prefer_parec = !prefer_parec;
+            }
 
             if running.load(Ordering::SeqCst) {
-                thread::sleep(Duration::from_millis(500));
+                for _ in 0..5 {
+                    if !running.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
             }
         }
     }
 }
 
-/// Build a universal `RgbFrame` representing the current FFT spectrum.
-pub fn build_audio_frame(bands: &[f32; NUM_BANDS], brightness: f32) -> RgbFrame {
-    let mut keys = HashMap::with_capacity(120);
+/// Build a universal `RgbFrame` representing the current FFT spectrum into `out`,
+/// reusing `out.keys` capacity for zero-allocation streaming.
+pub fn build_audio_frame_into(bands: &[f32; NUM_BANDS], brightness: f32, out: &mut RgbFrame) {
+    let layout_keys = layout::keys();
+    out.keys.clear();
+    if out.keys.capacity() < layout_keys.len() {
+        out.keys.reserve(layout_keys.len() - out.keys.capacity());
+    }
     let mut sums = [(0u64, 0u64, 0u64); 3];
     let mut counts = [0u64; 3];
     let mut total = (0u64, 0u64, 0u64);
@@ -348,7 +418,7 @@ pub fn build_audio_frame(bands: &[f32; NUM_BANDS], brightness: f32) -> RgbFrame 
         (18.0 * brightness.clamp(0.0, 1.0)) as u8,
     );
 
-    for k in layout::keys() {
+    for k in layout_keys {
         let (cx, cy) = layout::normalized_center(k);
         let band_idx = ((cx * NUM_BANDS as f32).floor() as usize).min(NUM_BANDS - 1);
         let level = bands[band_idx];
@@ -359,7 +429,7 @@ pub fn build_audio_frame(bands: &[f32; NUM_BANDS], brightness: f32) -> RgbFrame 
         } else {
             dim
         };
-        keys.insert(k.code, color);
+        out.keys.insert(k.code, color);
 
         let z = if cx < 1.0 / 3.0 {
             0
@@ -387,17 +457,17 @@ pub fn build_audio_frame(bands: &[f32; NUM_BANDS], brightness: f32) -> RgbFrame 
         )
     };
 
-    let zones_3 = [
+    out.zones_3 = [
         avg(sums[0], counts[0]),
         avg(sums[1], counts[1]),
         avg(sums[2], counts[2]),
     ];
 
-    // Mirrored stereo bounce for the 6-zone ALC lightbar & dragon logo
+    // Mirrored stereo bounce for the 6-zone ALC lightbar & logo
     let bass = (bands[0] + bands[1]) * 0.5;
     let mid = (bands[5] + bands[6] + bands[7]) / 3.0;
     let high = (bands[11] + bands[12] + bands[13]) / 3.0;
-    let alc_zones = [
+    out.alc_zones = [
         heat_color(high, brightness),
         heat_color(mid, brightness),
         heat_color(bass, brightness),
@@ -405,21 +475,28 @@ pub fn build_audio_frame(bands: &[f32; NUM_BANDS], brightness: f32) -> RgbFrame 
         heat_color(mid, brightness),
         heat_color(high, brightness),
     ];
+    out.average = avg(total, total_count);
+}
 
-    RgbFrame {
-        keys,
-        zones_3,
-        alc_zones,
-        average: avg(total, total_count),
-    }
+/// Build a universal `RgbFrame` representing the current FFT spectrum.
+pub fn build_audio_frame(bands: &[f32; NUM_BANDS], brightness: f32) -> RgbFrame {
+    let mut frame = RgbFrame {
+        keys: HashMap::with_capacity(layout::keys().len()),
+        zones_3: [(0, 0, 0); 3],
+        alc_zones: [(0, 0, 0); 6],
+        average: (0, 0, 0),
+    };
+    build_audio_frame_into(bands, brightness, &mut frame);
+    frame
 }
 
 /// Build a hardware `Scene` snapshot from FFT spectrum bands (kept for compatibility).
 pub fn build_audio_scene(bands: &[f32; NUM_BANDS], brightness: f32) -> Scene {
     let frame = build_audio_frame(bands, brightness);
     let mut scene = Scene {
-        effects: HashMap::new(),
-        keys: HashMap::new(),
+        effects: HashMap::with_capacity(1),
+        keys: HashMap::with_capacity(frame.keys.len() + 4),
+        alc_keys: [Key::default(); 6],
     };
 
     let dummy_fade = protocol::fade((255, 255, 255), &[((255, 255, 255), 1000)]).0;
@@ -439,14 +516,16 @@ pub fn build_audio_scene(bands: &[f32; NUM_BANDS], brightness: f32) -> Scene {
         );
     }
     for (zid, &color) in frame.alc_zones.iter().enumerate() {
-        scene.keys.insert(
-            zid as u8,
-            Key {
-                color,
-                mode: protocol::MODE_STATIC,
-                ..Default::default()
-            },
-        );
+        let alc_key = Key {
+            color,
+            mode: protocol::MODE_STATIC,
+            ..Default::default()
+        };
+        scene.alc_keys[zid] = alc_key;
+        // Preserve 0..=3 in scene.keys without overwriting HID 0x04 (A) or 0x05 (B).
+        if zid < 4 {
+            scene.keys.insert(zid as u8, alc_key);
+        }
     }
 
     scene
@@ -476,14 +555,21 @@ pub fn run_visualizer_cli() -> Result<(), Box<dyn std::error::Error>> {
     let mut vis = AudioVisualizer::new();
     vis.start();
 
+    let mut frame = RgbFrame {
+        keys: HashMap::with_capacity(layout::keys().len()),
+        zones_3: [(0, 0, 0); 3],
+        alc_zones: [(0, 0, 0); 6],
+        average: (0, 0, 0),
+    };
+
     while CLI_RUNNING.load(Ordering::SeqCst) {
         if !vis.is_available() {
             eprintln!("Error: Neither 'pw-record' nor 'parec' found. Install pipewire-utils or pulseaudio-utils.");
             break;
         }
         let bands = vis.bands();
-        let frame = build_audio_frame(&bands, brightness);
-        if let Err(e) = manager.apply_frame_with_lightbar(&frame, current.lightbar_enabled) {
+        build_audio_frame_into(&bands, brightness, &mut frame);
+        if let Err(e) = manager.apply_frame_with_settings(&frame, &current) {
             eprintln!("Device write warning: {}", e);
             thread::sleep(Duration::from_millis(250));
             if let Ok(m) = BackendManager::load_all(&current) {
@@ -496,8 +582,14 @@ pub fn run_visualizer_cli() -> Result<(), Box<dyn std::error::Error>> {
 
     vis.stop();
     // Restore previous lighting cleanly on exit
-    let scene = crate::effects::build_scene(&current);
-    let _ = manager.apply_scene(&scene, &current);
+    let (kb_s, bar_s) = current.split_zoned();
+    let kb_scene = crate::effects::build_scene(&kb_s);
+    if current.has_zoned_override() {
+        let bar_scene = crate::effects::build_scene(&bar_s);
+        let _ = manager.apply_scenes_zoned(&kb_scene, &kb_s, &bar_scene, &bar_s);
+    } else {
+        let _ = manager.apply_scene(&kb_scene, &kb_s);
+    }
     println!("\nRestored previous lighting.");
     Ok(())
 }

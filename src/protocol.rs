@@ -40,7 +40,7 @@ pub const WAVE_Y_MAX: u16 = 0x040D;
 pub const WAVELENGTH_MIN: f32 = 0x1F as f32;
 pub const WAVELENGTH_MAX: f32 = 0x3E9 as f32;
 
-// ALC (Ambient / Aurora Lighting Controller - Lightbar & Dragon logo) constants
+// ALC (Ambient / Aurora Lighting Controller - Lightbar & Logo) constants
 pub const STEELSERIES_MSI_RGB_OPCODE: u8 = 0x0C;
 pub const STEELSERIES_MSI_RGB_ALC_MODE: u8 = 0x06;
 pub const STEELSERIES_MSI_RGB_KLC_MODE: u8 = 0x66;
@@ -53,6 +53,8 @@ pub const ALC_ZONE_LIGHTBAR_EXT: u8 = 4;
 pub const ALC_ZONE_DRAGON_EXT: u8 = 5;
 
 pub const ALC_ZONES: &[u8] = &[0, 1, 2, 3, 4, 5];
+pub const ALC_LIGHTBAR_ZONES: &[u8] = &[0, 1, 2, 4];
+pub const ALC_LOGO_ZONES: &[u8] = &[3, 5];
 
 const KEY_PACKET_TAIL: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x08, 0x39];
 
@@ -143,8 +145,11 @@ pub fn key_packet(region: u8, keys: &HashMap<u8, Key>) -> Result<[u8; FEATURE_SI
     packet[2] = region;
     packet[3] = 0x00;
 
+    let mut sorted_keys: Vec<(u8, &Key)> = keys.iter().map(|(&c, k)| (c, k)).collect();
+    sorted_keys.sort_unstable_by_key(|&(c, _)| c);
+
     let mut offset = 4;
-    for (&code, key) in keys.iter() {
+    for (code, key) in sorted_keys {
         packet[offset] = key.color.0;
         packet[offset + 1] = key.color.1;
         packet[offset + 2] = key.color.2;
@@ -170,27 +175,103 @@ pub fn key_packet(region: u8, keys: &HashMap<u8, Key>) -> Result<[u8; FEATURE_SI
     Ok(packet)
 }
 
-pub fn key_packets(keys: &HashMap<u8, Key>) -> Vec<[u8; FEATURE_SIZE]> {
-    let mut packets = Vec::with_capacity(REGIONS.len());
+pub fn write_key_packets_into(keys: &HashMap<u8, Key>, out: &mut [[u8; FEATURE_SIZE]; 4]) -> usize {
+    let mut count = 0usize;
     for &(region, codes) in REGIONS {
-        let subset: HashMap<u8, Key> = codes
-            .iter()
-            .filter_map(|&code| keys.get(&code).map(|&k| (code, k)))
-            .collect();
-        if !subset.is_empty() {
-            if let Ok(pkt) = key_packet(region, &subset) {
-                packets.push(pkt);
+        let packet = &mut out[count];
+        packet.fill(0);
+        packet[0] = 0x0E;
+        packet[2] = region;
+        let mut offset = 4;
+        let mut key_count = 0usize;
+
+        for &code in codes {
+            if let Some(key) = keys.get(&code) {
+                if key_count >= KEYS_PER_PACKET {
+                    break;
+                }
+                packet[offset] = key.color.0;
+                packet[offset + 1] = key.color.1;
+                packet[offset + 2] = key.color.2;
+
+                packet[offset + 3] = key.reactive_color.0;
+                packet[offset + 4] = key.reactive_color.1;
+                packet[offset + 5] = key.reactive_color.2;
+
+                let ms_bytes = key.reactive_ms.to_le_bytes();
+                packet[offset + 6] = ms_bytes[0];
+                packet[offset + 7] = ms_bytes[1];
+
+                packet[offset + 8] = key.effect;
+                packet[offset + 9] = key.mode;
+                packet[offset + 10] = 0x00;
+                packet[offset + 11] = code;
+
+                offset += 12;
+                key_count += 1;
             }
         }
+
+        if key_count > 0 {
+            packet[508..524].copy_from_slice(&KEY_PACKET_TAIL);
+            count += 1;
+        }
     }
-    packets
+    count
 }
 
-pub fn effect_packet(slot: u8, effect: &Effect) -> Result<[u8; FEATURE_SIZE], &'static str> {
+pub fn write_static_rgb_key_packets_into(
+    keys: &HashMap<u8, (u8, u8, u8)>,
+    out: &mut [[u8; FEATURE_SIZE]; 4],
+) -> usize {
+    let mut count = 0usize;
+    for &(region, codes) in REGIONS {
+        let packet = &mut out[count];
+        packet.fill(0);
+        packet[0] = 0x0E;
+        packet[2] = region;
+        let mut offset = 4;
+        let mut key_count = 0usize;
+
+        for &code in codes {
+            if let Some(&(r, g, b)) = keys.get(&code) {
+                if key_count >= KEYS_PER_PACKET {
+                    break;
+                }
+                packet[offset] = r;
+                packet[offset + 1] = g;
+                packet[offset + 2] = b;
+                packet[offset + 9] = MODE_STATIC;
+                packet[offset + 11] = code;
+
+                offset += 12;
+                key_count += 1;
+            }
+        }
+
+        if key_count > 0 {
+            packet[508..524].copy_from_slice(&KEY_PACKET_TAIL);
+            count += 1;
+        }
+    }
+    count
+}
+
+pub fn key_packets(keys: &HashMap<u8, Key>) -> Vec<[u8; FEATURE_SIZE]> {
+    let mut buf = [[0u8; FEATURE_SIZE]; 4];
+    let count = write_key_packets_into(keys, &mut buf);
+    buf[..count].to_vec()
+}
+
+pub fn write_effect_packet_into(
+    slot: u8,
+    effect: &Effect,
+    packet: &mut [u8; FEATURE_SIZE],
+) -> Result<(), &'static str> {
     if effect.transitions.is_empty() || effect.transitions.len() > MAX_TRANSITIONS {
         return Err("an effect needs 1..16 transitions");
     }
-    let mut packet = [0u8; FEATURE_SIZE];
+    packet.fill(0);
     packet[0] = 0x0B;
 
     for (i, tr) in effect.transitions.iter().enumerate() {
@@ -231,13 +312,24 @@ pub fn effect_packet(slot: u8, effect: &Effect) -> Result<[u8; FEATURE_SIZE], &'
     }
 
     packet[0x96] = effect.transitions.len() as u8;
-    let total: u32 = effect.transitions.iter().map(|tr| tr.duration as u32).sum();
-    let total_clamped = clamp(total, 0, 0xFFFF) as u16;
+    let total: u32 = effect
+        .transitions
+        .iter()
+        .map(|tr| clamp(tr.duration, 1, 0xFFFF) as u32)
+        .sum();
+    let total_clamped = clamp(total, 1, 0xFFFF) as u16;
     packet[0x98..0x9A].copy_from_slice(&total_clamped.to_le_bytes());
 
+    Ok(())
+}
+
+pub fn effect_packet(slot: u8, effect: &Effect) -> Result<[u8; FEATURE_SIZE], &'static str> {
+    let mut packet = [0u8; FEATURE_SIZE];
+    write_effect_packet_into(slot, effect, &mut packet)?;
     Ok(packet)
 }
 
+/// Proven empty effect slot packet for SteelSeries KLC/ALC (`0x0B`, slot, zeroed payload).
 pub fn empty_effect_packet(slot: u8) -> [u8; FEATURE_SIZE] {
     let mut packet = [0u8; FEATURE_SIZE];
     packet[0] = 0x0B;
@@ -245,12 +337,19 @@ pub fn empty_effect_packet(slot: u8) -> [u8; FEATURE_SIZE] {
     packet
 }
 
-pub fn alc_report_0c(zones: &[(u8, (u8, u8, u8))]) -> [u8; FEATURE_SIZE] {
-    let mut packet = [0xFFu8; FEATURE_SIZE];
+pub fn write_alc_report_0c_into(zones: &[(u8, (u8, u8, u8))], packet: &mut [u8; FEATURE_SIZE]) {
+    // Match Linux kernel `drivers/hid/hid-steelseries.c` (`steelseries_msi_rgb_set_blocking`):
+    // zero-filled 524-byte buffer, every 4-byte unused slot gets ID 0xFF with RGB (0, 0, 0),
+    // never filling unused RGB channels or trailer bytes with 0xFF.
+    packet.fill(0);
     packet[0] = STEELSERIES_MSI_RGB_OPCODE; // 0x0C
     packet[1] = 0x00;
     packet[2] = STEELSERIES_MSI_RGB_ALC_MODE; // 0x06
     packet[3] = 0x00;
+
+    for offset in (4..FEATURE_SIZE).step_by(4) {
+        packet[offset] = 0xFF;
+    }
 
     for (i, &(zone, (r, g, b))) in zones.iter().enumerate() {
         let offset = 4 + i * 4;
@@ -261,6 +360,11 @@ pub fn alc_report_0c(zones: &[(u8, (u8, u8, u8))]) -> [u8; FEATURE_SIZE] {
             packet[offset + 3] = b;
         }
     }
+}
+
+pub fn alc_report_0c(zones: &[(u8, (u8, u8, u8))]) -> [u8; FEATURE_SIZE] {
+    let mut packet = [0u8; FEATURE_SIZE];
+    write_alc_report_0c_into(zones, &mut packet);
     packet
 }
 
@@ -302,6 +406,36 @@ pub fn refresh_packet() -> [u8; OUTPUT_SIZE] {
     let mut packet = [0u8; OUTPUT_SIZE];
     packet[0] = 0x09;
     packet
+}
+
+/// Static commit finalize frame (`[0x0D, 0x00, 0x02, 0...]`) used after `0x0E` mode-1 static tables.
+pub fn commit_packet_0d() -> [u8; OUTPUT_SIZE] {
+    let mut packet = [0u8; OUTPUT_SIZE];
+    packet[0] = 0x0D;
+    packet[2] = 0x02;
+    packet
+}
+
+/// Validate that any `0x0B` effect frame has >= 1 transition and >= 1 total tick
+/// before touching hardware (guards against firmware lockups like msi-perkeyrgb #24).
+pub fn is_safe_effect_packet(packet: &[u8; FEATURE_SIZE]) -> bool {
+    if packet[0] != 0x0B {
+        return true;
+    }
+    let count = packet[0x96];
+    let total = u16::from_le_bytes([packet[0x98], packet[0x99]]);
+    count >= 1 && total >= 1
+}
+
+/// Minimum 10ms ticks required for the KLC 12.4 fixed-point engine (max slope 127)
+/// to transition between two RGB colors without clipping.
+#[inline]
+pub fn min_fade_ticks(from: (u8, u8, u8), to: (u8, u8, u8)) -> u16 {
+    let dr = (from.0 as i32 - to.0 as i32).abs();
+    let dg = (from.1 as i32 - to.1 as i32).abs();
+    let db = (from.2 as i32 - to.2 as i32).abs();
+    let max_delta = dr.max(dg).max(db);
+    (((max_delta << 4) + 126) / 127).max(1) as u16
 }
 
 pub fn fade(

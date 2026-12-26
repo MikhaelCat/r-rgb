@@ -1,7 +1,11 @@
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
 use r_rgb::build_scene;
-use r_rgb::protocol::{empty_effect_packet, key_packets, refresh_packet};
+use r_rgb::protocol::{
+    empty_effect_packet, key_packets, refresh_packet, write_static_rgb_key_packets_into,
+    FEATURE_SIZE,
+};
 use r_rgb::settings::Settings;
+use r_rgb::RgbFrame;
 
 fn bench_scene_building(c: &mut Criterion) {
     let mut group = c.benchmark_group("effects_and_packets");
@@ -51,6 +55,65 @@ fn bench_scene_building(c: &mut Criterion) {
             let ref_pkt = refresh_packet();
             black_box((k_pkts, empty, ref_pkt));
         })
+    });
+
+    group.bench_function("packet_serialization_zero_alloc", |b| {
+        let settings = Settings {
+            enabled: true,
+            effect: "rainbow".to_string(),
+            ..Default::default()
+        };
+        let sim = r_rgb::Simulator::new(build_scene(&settings));
+        let frame = sim.render_frame(1.23);
+        let mut pkt_buf = [[0u8; FEATURE_SIZE]; 4];
+
+        b.iter(|| {
+            let count =
+                write_static_rgb_key_packets_into(black_box(&frame.keys), black_box(&mut pkt_buf));
+            black_box((count, &pkt_buf[..count]));
+        })
+    });
+
+    group.bench_function("simulator_render_frame_rainbow", |b| {
+        let settings = Settings {
+            enabled: true,
+            effect: "rainbow".to_string(),
+            ..Default::default()
+        };
+        let sim = r_rgb::Simulator::new(build_scene(&settings));
+        b.iter(|| black_box(sim.render_frame(black_box(1.23))))
+    });
+
+    group.bench_function("simulator_render_frame_into_rainbow", |b| {
+        let settings = Settings {
+            enabled: true,
+            effect: "rainbow".to_string(),
+            ..Default::default()
+        };
+        let sim = r_rgb::Simulator::new(build_scene(&settings));
+        let mut frame = RgbFrame::default();
+        b.iter(|| {
+            sim.render_frame_into(black_box(1.23), &mut frame);
+            black_box(&frame);
+        })
+    });
+
+    group.bench_function("simulator_render_alc_zones_rainbow", |b| {
+        let settings = Settings {
+            enabled: true,
+            effect: "rainbow".to_string(),
+            ..Default::default()
+        };
+        let sim = r_rgb::Simulator::new(build_scene(&settings));
+        b.iter(|| black_box(sim.render_alc_zones(black_box(1.23))))
+    });
+
+    group.bench_function("audio_fft_512_spectrum", |b| {
+        let mut samples = [0.0f32; r_rgb::audio::FFT_SIZE];
+        for (i, s) in samples.iter_mut().enumerate() {
+            *s = (2.0 * std::f32::consts::PI * 440.0 * i as f32 / r_rgb::audio::SAMPLE_RATE).sin();
+        }
+        b.iter(|| black_box(r_rgb::audio::compute_spectrum_bands(black_box(&samples))))
     });
 
     group.finish();

@@ -86,6 +86,15 @@ impl MultiDeviceManager {
         self.inner.apply_scene(scene, settings)
     }
 
+    pub fn apply_settings_scoped(
+        &mut self,
+        prev: Option<&Settings>,
+        next: &Settings,
+        force: bool,
+    ) -> io::Result<()> {
+        self.inner.apply_settings_scoped(prev, next, force)
+    }
+
     pub fn apply_scenes_zoned(&mut self, kb_scene: &Scene, bar_scene: &Scene) -> io::Result<()> {
         let kb_settings = Settings::default();
         let bar_settings = Settings::default();

@@ -40,3 +40,27 @@ fn test_loop_memory_stability() {
         let _ref = refresh_packet();
     }
 }
+
+#[test]
+fn test_streaming_render_memory_stability() {
+    use r_rgb::effects::{RgbFrame, Simulator};
+
+    let s = Settings {
+        enabled: true,
+        effect: "aurora".to_string(),
+        color: "#00ffff".to_string(),
+        speed: 0.6,
+        brightness: 0.9,
+        direction: "right".to_string(),
+        wave_size: 0.5,
+        ..Default::default()
+    };
+    let sim = Simulator::new(build_scene(&s));
+    let mut frame = RgbFrame::solid((0, 0, 0));
+
+    for i in 0..20_000 {
+        let t = (i as f32) * 0.0416;
+        let _zones = sim.render_alc_zones(t);
+        sim.render_frame_into(t, &mut frame);
+    }
+}

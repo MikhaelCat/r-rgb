@@ -14,7 +14,7 @@ use std::time::Duration;
 use nix::ioctl_readwrite_bad;
 
 use crate::backends::{BackendKind, Capabilities, DiscoveredDevice, HidEntry, RgbBackend};
-use crate::effects::{RgbFrame, Scene, Simulator};
+use crate::effects::{RgbFrame, Scene, Simulator, EFFECTS};
 use crate::settings::{parse_color, Settings};
 
 pub const RAZER_VID: u16 = 0x1532;
@@ -86,48 +86,45 @@ pub fn build_report(
 }
 
 pub fn brightness_report(tx: u8, brightness: u8) -> [u8; RAZER_REPORT_LEN] {
-    // Extended Matrix Brightness: class 0x0F, cmd 0x04, args [varstore, led_id, val]
-    build_report(tx, 0x0F, 0x04, &[0x01, 0x05, brightness])
+    // Extended Matrix Brightness (NOSTORE = 0x00 avoids NVRAM flash wear)
+    build_report(tx, 0x0F, 0x04, &[0x00, 0x05, brightness])
 }
 
 pub fn static_effect_report(tx: u8, rgb: (u8, u8, u8)) -> [u8; RAZER_REPORT_LEN] {
-    // Extended Matrix Effect (Static = 0x01)
+    // Extended Matrix Effect (Static = 0x01, NOSTORE = 0x00)
     build_report(
         tx,
         0x0F,
         0x02,
-        &[0x01, 0x05, 0x01, 0x00, 0x00, 0x01, rgb.0, rgb.1, rgb.2],
+        &[0x00, 0x05, 0x01, 0x00, 0x00, 0x01, rgb.0, rgb.1, rgb.2],
     )
 }
 
 pub fn breathing_effect_report(tx: u8, rgb: (u8, u8, u8)) -> [u8; RAZER_REPORT_LEN] {
-    // Extended Matrix Effect (Breathing single color = 0x02)
     build_report(
         tx,
         0x0F,
         0x02,
-        &[0x01, 0x05, 0x02, 0x01, 0x00, 0x01, rgb.0, rgb.1, rgb.2],
+        &[0x00, 0x05, 0x02, 0x01, 0x00, 0x01, rgb.0, rgb.1, rgb.2],
     )
 }
 
 pub fn spectrum_effect_report(tx: u8) -> [u8; RAZER_REPORT_LEN] {
-    // Extended Matrix Effect (Spectrum = 0x03)
-    build_report(tx, 0x0F, 0x02, &[0x01, 0x05, 0x03, 0x00, 0x00, 0x00])
+    build_report(tx, 0x0F, 0x02, &[0x00, 0x05, 0x03, 0x00, 0x00, 0x00])
 }
 
 pub fn wave_effect_report(tx: u8, direction: u8) -> [u8; RAZER_REPORT_LEN] {
     // Extended Matrix Effect (Wave = 0x04, direction 1 = right, 2 = left)
-    build_report(tx, 0x0F, 0x02, &[0x01, 0x05, 0x04, direction, 0x28, 0x00])
+    build_report(tx, 0x0F, 0x02, &[0x00, 0x05, 0x04, direction, 0x28])
 }
 
 pub fn reactive_effect_report(tx: u8, rgb: (u8, u8, u8), speed: u8) -> [u8; RAZER_REPORT_LEN] {
-    // Extended Matrix Effect (Reactive = 0x05, speed 1..=4)
     build_report(
         tx,
         0x0F,
         0x02,
         &[
-            0x01,
+            0x00,
             0x05,
             0x05,
             0x00,
@@ -167,16 +164,33 @@ pub fn match_entry(entry: &HidEntry) -> Option<DiscoveredDevice> {
             direct_frames: true,
             color: true,
             is_lightbar: false,
+            is_logo: false,
         },
         writable: entry.writable,
         meta: format!("{:02x}", tx),
     })
 }
 
+pub trait RazerWriter: Send {
+    fn send_report(&mut self, report: [u8; RAZER_REPORT_LEN]) -> io::Result<()>;
+}
+
+impl RazerWriter for File {
+    fn send_report(&mut self, report: [u8; RAZER_REPORT_LEN]) -> io::Result<()> {
+        let mut buf = [0u8; RAZER_BUF_LEN];
+        buf[1..].copy_from_slice(&report);
+        // SAFETY: `self` holds a valid hidraw fd and `buf` matches HIDIOCSFEATURE_91 length.
+        unsafe { hidiocsfeature_91(self.as_raw_fd(), &mut buf) }.map_err(io::Error::from)?;
+        thread::sleep(Duration::from_millis(2));
+        Ok(())
+    }
+}
+
 pub struct RazerBackend {
-    file: File,
+    writer: Box<dyn RazerWriter>,
     info: DiscoveredDevice,
     tx: u8,
+    last_brightness: Option<u8>,
 }
 
 impl RazerBackend {
@@ -187,19 +201,41 @@ impl RazerBackend {
             .custom_flags(libc::O_CLOEXEC)
             .open(&info.path)?;
         let tx = u8::from_str_radix(info.meta.trim(), 16).unwrap_or(0x1F);
-        Ok(Self { file, info, tx })
+        Ok(Self::with_writer(info, tx, Box::new(file)))
+    }
+
+    pub fn with_writer(info: DiscoveredDevice, tx: u8, writer: Box<dyn RazerWriter>) -> Self {
+        Self {
+            writer,
+            info,
+            tx,
+            last_brightness: None,
+        }
     }
 
     fn send(&mut self, report: [u8; RAZER_REPORT_LEN]) -> io::Result<()> {
-        let mut buf = [0u8; RAZER_BUF_LEN];
-        buf[1..].copy_from_slice(&report);
-        // SAFETY: `self.file` holds a valid hidraw fd and `buf` matches HIDIOCSFEATURE_91 length.
-        let res = unsafe { hidiocsfeature_91(self.file.as_raw_fd(), &mut buf) };
-        if res.is_err() {
-            return Err(io::Error::last_os_error());
+        self.writer.send_report(report)
+    }
+
+    fn scale(rgb: (u8, u8, u8), brightness: f32) -> (u8, u8, u8) {
+        let b = brightness.clamp(0.0, 1.0);
+        (
+            (rgb.0 as f32 * b).round().clamp(0.0, 255.0) as u8,
+            (rgb.1 as f32 * b).round().clamp(0.0, 255.0) as u8,
+            (rgb.2 as f32 * b).round().clamp(0.0, 255.0) as u8,
+        )
+    }
+
+    fn unscale(rgb: (u8, u8, u8), brightness: f32) -> (u8, u8, u8) {
+        let b = brightness.clamp(0.0, 1.0);
+        if b <= 0.001 {
+            return (0, 0, 0);
         }
-        thread::sleep(Duration::from_millis(2));
-        Ok(())
+        (
+            ((rgb.0 as f32) / b).round().clamp(0.0, 255.0) as u8,
+            ((rgb.1 as f32) / b).round().clamp(0.0, 255.0) as u8,
+            ((rgb.2 as f32) / b).round().clamp(0.0, 255.0) as u8,
+        )
     }
 }
 
@@ -210,16 +246,31 @@ impl RgbBackend for RazerBackend {
 
     fn apply_scene(&mut self, scene: &Scene, settings: &Settings) -> io::Result<()> {
         if !settings.enabled {
-            return self.send(brightness_report(self.tx, 0));
+            self.send(brightness_report(self.tx, 0))?;
+            self.last_brightness = Some(0);
+            return Ok(());
         }
 
         let bri = (settings.brightness.clamp(0.0, 1.0) * 255.0).round() as u8;
         self.send(brightness_report(self.tx, bri))?;
+        self.last_brightness = Some(bri);
 
-        let rgb = if let Ok(c) = parse_color(&settings.color) {
-            c
+        let uses_color = EFFECTS
+            .iter()
+            .find(|e| e.id == settings.effect)
+            .map(|e| e.uses_color)
+            .unwrap_or(true);
+
+        let rgb = if uses_color {
+            if let Ok(c) = parse_color(&settings.color) {
+                c
+            } else {
+                let avg = Simulator::new(scene.clone()).render_frame(0.0).average;
+                Self::unscale(avg, settings.brightness)
+            }
         } else {
-            Simulator::new(scene.clone()).render_frame(0.0).average
+            let avg = Simulator::new(scene.clone()).render_frame(0.0).average;
+            Self::unscale(avg, settings.brightness)
         };
 
         let report = match settings.effect.as_str() {
@@ -231,7 +282,10 @@ impl RgbBackend for RazerBackend {
                 wave_effect_report(self.tx, dir)
             }
             "reactive" => {
-                let hi = parse_color(&settings.highlight).unwrap_or((255, 255, 255));
+                let hi = Self::scale(
+                    parse_color(&settings.highlight).unwrap_or((255, 255, 255)),
+                    settings.brightness,
+                );
                 let spd = (4.0 - settings.speed.clamp(0.0, 1.0) * 3.0).round() as u8;
                 reactive_effect_report(self.tx, hi, spd)
             }
@@ -241,6 +295,10 @@ impl RgbBackend for RazerBackend {
     }
 
     fn apply_frame(&mut self, frame: &RgbFrame) -> io::Result<()> {
+        if frame.average != (0, 0, 0) && self.last_brightness != Some(255) {
+            self.send(brightness_report(self.tx, 255))?;
+            self.last_brightness = Some(255);
+        }
         self.send(static_effect_report(self.tx, frame.average))
     }
 }

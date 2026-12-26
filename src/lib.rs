@@ -3,6 +3,8 @@ pub mod backends;
 pub mod device;
 pub mod effects;
 pub mod gui;
+pub mod hotkeys;
+pub mod ipc;
 pub mod layout;
 pub mod protocol;
 pub mod settings;

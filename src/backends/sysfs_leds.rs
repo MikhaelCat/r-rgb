@@ -19,6 +19,29 @@ pub fn is_kbd_backlight_name(name: &str) -> bool {
     lower.contains("kbd_backlight") || lower.contains("keyboard_backlight")
 }
 
+/// Check whether a sysfs LED directory name represents a chassis lightbar / strip
+/// (e.g. `asus::lightbar`, `*::underglow`).
+pub fn is_lightbar_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.contains("lightbar") || lower.contains("underglow") || lower.contains("::strip")
+}
+
+/// Check whether a sysfs LED directory name represents a lid emblem / dragon / armor logo
+/// (e.g. `*::logo`, `*::lid`, `*::emblem`).
+pub fn is_logo_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.contains("::logo")
+        || lower.contains("_logo")
+        || lower.contains("::lid")
+        || lower.contains("::emblem")
+        || lower.contains("::dragon")
+}
+
+/// Check whether a sysfs LED directory name represents any secondary lightbar or logo zone.
+pub fn is_lightbar_or_logo_name(name: &str) -> bool {
+    is_lightbar_name(name) || is_logo_name(name)
+}
+
 /// Format an RGB color according to a kernel `multi_index` string (e.g. `"red green blue"`).
 pub fn format_multi_intensity(multi_index: &str, rgb: (u8, u8, u8)) -> String {
     let tokens: Vec<&str> = multi_index.split_whitespace().collect();
@@ -52,7 +75,10 @@ pub fn discover() -> Vec<DiscoveredDevice> {
             Some(n) => n.to_string(),
             None => continue,
         };
-        if !is_kbd_backlight_name(&name) {
+        let is_kbd = is_kbd_backlight_name(&name);
+        let is_logo = is_logo_name(&name);
+        let is_lb = is_lightbar_name(&name);
+        if !is_kbd && !is_lb && !is_logo {
             continue;
         }
 
@@ -78,19 +104,27 @@ pub fn discover() -> Vec<DiscoveredDevice> {
             is_path_writable(&brightness_path)
         };
 
+        let label = if is_logo {
+            format!("Sysfs Logo/Emblem ({})", name)
+        } else if is_lb {
+            format!("Sysfs Lightbar ({})", name)
+        } else {
+            format!("Sysfs Keyboard Backlight ({})", name)
+        };
         devices.push(DiscoveredDevice {
             backend: BackendKind::SysfsLed,
             path: node,
             vendor_id: 0,
             product_id: 0,
-            name: format!("Sysfs Keyboard Backlight ({})", name),
+            name: label,
             capabilities: Capabilities {
                 per_key: false,
                 zones: 1,
                 hardware_effects: false,
                 direct_frames: is_multicolor,
                 color: is_multicolor,
-                is_lightbar: false,
+                is_lightbar: is_lb,
+                is_logo,
             },
             writable,
             meta: multi_index,
@@ -104,6 +138,8 @@ pub struct SysfsLedBackend {
     info: DiscoveredDevice,
     max_brightness: u32,
     is_multicolor: bool,
+    last_brightness: Option<u32>,
+    last_rgb: Option<(u8, u8, u8)>,
 }
 
 impl SysfsLedBackend {
@@ -120,17 +156,29 @@ impl SysfsLedBackend {
             info,
             max_brightness,
             is_multicolor,
+            last_brightness: None,
+            last_rgb: None,
         })
     }
 
-    fn write_level(&self, level: f32) -> io::Result<()> {
+    fn write_level(&mut self, level: f32) -> io::Result<()> {
         let scaled = (level.clamp(0.0, 1.0) * self.max_brightness as f32).round() as u32;
-        fs::write(self.info.path.join("brightness"), scaled.to_string())
+        if self.last_brightness == Some(scaled) {
+            return Ok(());
+        }
+        fs::write(self.info.path.join("brightness"), scaled.to_string())?;
+        self.last_brightness = Some(scaled);
+        Ok(())
     }
 
-    fn write_rgb(&self, rgb: (u8, u8, u8)) -> io::Result<()> {
+    fn write_rgb(&mut self, rgb: (u8, u8, u8)) -> io::Result<()> {
+        if self.last_rgb == Some(rgb) {
+            return Ok(());
+        }
         let formatted = format_multi_intensity(&self.info.meta, rgb);
-        fs::write(self.info.path.join("multi_intensity"), formatted)
+        fs::write(self.info.path.join("multi_intensity"), formatted)?;
+        self.last_rgb = Some(rgb);
+        Ok(())
     }
 }
 
@@ -140,7 +188,11 @@ impl RgbBackend for SysfsLedBackend {
     }
 
     fn apply_scene(&mut self, scene: &Scene, settings: &Settings) -> io::Result<()> {
-        if !settings.enabled {
+        let caps = self.info.capabilities;
+        let off = !settings.enabled
+            || (caps.is_logo && !settings.logo_enabled)
+            || (caps.is_lightbar && !caps.is_logo && !settings.lightbar_enabled);
+        if off {
             return self.write_level(0.0);
         }
 
@@ -148,7 +200,9 @@ impl RgbBackend for SysfsLedBackend {
             let sim = Simulator::new(scene.clone());
             let frame = sim.render_frame(0.0);
             self.write_rgb(frame.average)?;
-            self.write_level(settings.brightness)
+            // `frame.average` is already brightness-scaled — avoid kernel double-dimming!
+            let level = if frame.average == (0, 0, 0) { 0.0 } else { 1.0 };
+            self.write_level(level)
         } else {
             self.write_level(settings.brightness)
         }

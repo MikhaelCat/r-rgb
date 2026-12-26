@@ -485,3 +485,813 @@ fn test_all_50_effects_quality_invariants() {
         }
     }
 }
+
+#[test]
+fn test_settings_effective_eq_and_hash() {
+    let base = Settings {
+        enabled: true,
+        effect: "aurora".to_string(),
+        color: "#00ff00".to_string(),
+        highlight: "#ffffff".to_string(),
+        brightness: 0.8,
+        speed: 0.6,
+        direction: "right".to_string(),
+        wave_size: 0.5,
+        ..Default::default()
+    };
+
+    // Secondary-only toggles MUST keep kbd_effective_eq true and hash identical
+    let mut sec_only = base.clone();
+    sec_only.lightbar_enabled = false;
+    sec_only.logo_enabled = false;
+    sec_only.bar_brightness = 0.25;
+    sec_only.independent_zones = true;
+    sec_only.bar_color = Some("#ff00ff".to_string());
+    sec_only.fps = 60;
+    assert!(base.kbd_effective_eq(&sec_only));
+    assert_eq!(base.kbd_state_hash(), sec_only.kbd_state_hash());
+    assert!(!base.secondary_effective_eq(&sec_only));
+
+    // Changing keyboard parameters MUST invalidate kbd_effective_eq and hash
+    let mut kbd_diff = base.clone();
+    kbd_diff.kbd_brightness = 0.4;
+    assert!(!base.kbd_effective_eq(&kbd_diff));
+    assert_ne!(base.kbd_state_hash(), kbd_diff.kbd_state_hash());
+    assert!(base.secondary_effective_eq(&kbd_diff));
+
+    let mut bal_diff = base.clone();
+    bal_diff.zone_balance = -0.5;
+    assert!(!base.kbd_effective_eq(&bal_diff));
+    assert!(base.secondary_effective_eq(&bal_diff));
+
+    // Off-state short-circuit for keyboard
+    let mut kbd_off_a = base.clone();
+    kbd_off_a.enabled = false;
+    let mut kbd_off_b = base.clone();
+    kbd_off_b.kbd_brightness = 0.0;
+    kbd_off_b.effect = "fire".to_string();
+    kbd_off_b.color = "#123456".to_string();
+    assert!(kbd_off_a.kbd_effective_eq(&kbd_off_b));
+    assert_eq!(kbd_off_a.kbd_state_hash(), kbd_off_b.kbd_state_hash());
+
+    // Secondary independent_zones with bar_color == None resolves to self.color
+    let ind_none = Settings {
+        independent_zones: true,
+        bar_color: None,
+        color: "#00ff00".to_string(),
+        ..base.clone()
+    };
+    let ind_explicit = Settings {
+        independent_zones: true,
+        bar_color: Some("#00ff00".to_string()),
+        effect: "fire".to_string(),
+        speed: 0.9,
+        ..base.clone()
+    };
+    assert!(ind_none.secondary_effective_eq(&ind_explicit));
+
+    let mut ind_color_changed = ind_none.clone();
+    ind_color_changed.color = "#ff0000".to_string();
+    assert!(!ind_none.secondary_effective_eq(&ind_color_changed));
+
+    // Secondary off-state short-circuit
+    let mut sec_off_a = base.clone();
+    sec_off_a.lightbar_enabled = false;
+    sec_off_a.logo_enabled = false;
+    let mut sec_off_b = base.clone();
+    sec_off_b.bar_brightness = 0.0;
+    sec_off_b.effect = "plasma".to_string();
+    let mut sec_off_c = base.clone();
+    sec_off_c.enabled = false;
+    assert!(sec_off_a.secondary_effective_eq(&sec_off_b));
+    assert!(sec_off_a.secondary_effective_eq(&sec_off_c));
+}
+
+#[test]
+fn test_steelseries_klc_alc_dirty_diffing_and_mock_hid() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Arc, Mutex};
+
+    use r_rgb::backends::steelseries_klc::{self, HidWriter, SteelSeriesBackend};
+    use r_rgb::backends::{BackendManager, Capabilities, RgbBackend};
+
+    #[derive(Clone, Debug)]
+    struct RecordedPkt {
+        is_feature: bool,
+        opcode: u8,
+        bytes: Vec<u8>,
+    }
+
+    struct MockHidWriter {
+        log: Arc<Mutex<Vec<RecordedPkt>>>,
+    }
+
+    impl HidWriter for MockHidWriter {
+        fn send_feature(
+            &mut self,
+            packet: &mut [u8; protocol::FEATURE_SIZE],
+        ) -> std::io::Result<()> {
+            self.log.lock().unwrap().push(RecordedPkt {
+                is_feature: true,
+                opcode: packet[0],
+                bytes: packet.to_vec(),
+            });
+            Ok(())
+        }
+
+        fn send_output(&mut self, packet: &[u8]) -> std::io::Result<()> {
+            self.log.lock().unwrap().push(RecordedPkt {
+                is_feature: false,
+                opcode: packet.first().copied().unwrap_or(0),
+                bytes: packet.to_vec(),
+            });
+            Ok(())
+        }
+    }
+
+    // R5 device discovery labels (no brand/model names)
+    let klc_entry = HidEntry {
+        dev_path: "/dev/hidraw90".into(),
+        sysfs_path: "/sys/class/hidraw/hidraw90".into(),
+        bus: 0x03,
+        vendor_id: 0x1038,
+        product_id: 0x1122,
+        hid_id: "0003:00001038:00001122".into(),
+        name: "HID KLC".into(),
+        interface: Some("1-7:1.0".into()),
+        report_descriptor: vec![],
+        writable: true,
+    };
+    let klc_dev = steelseries_klc::match_entry(&klc_entry).expect("KLC should match");
+    assert_eq!(klc_dev.name, "Per-Key RGB Keyboard (KLC)");
+    assert!(!klc_dev.name.contains("MSI"));
+
+    let alc_entry = HidEntry {
+        dev_path: "/dev/hidraw91".into(),
+        sysfs_path: "/sys/class/hidraw/hidraw91".into(),
+        product_id: 0x1161,
+        hid_id: "0003:00001038:00001161".into(),
+        interface: Some("1-9:1.0".into()),
+        ..klc_entry
+    };
+    let alc_dev = steelseries_klc::match_entry(&alc_entry).expect("ALC should match");
+    assert_eq!(alc_dev.name, "Front Lightbar & Logo (ALC)");
+    assert!(!alc_dev.name.contains("Dragon"));
+
+    let klc_log = Arc::new(Mutex::new(Vec::new()));
+    let alc_log = Arc::new(Mutex::new(Vec::new()));
+
+    let mut klc_only = SteelSeriesBackend::with_writer(
+        klc_dev.clone(),
+        Box::new(MockHidWriter {
+            log: klc_log.clone(),
+        }),
+    );
+    let mut alc_only = SteelSeriesBackend::with_writer(
+        alc_dev.clone(),
+        Box::new(MockHidWriter {
+            log: alc_log.clone(),
+        }),
+    );
+
+    // Check needs_streaming rules
+    let s_static = Settings {
+        enabled: true,
+        effect: "static".to_string(),
+        color: "#ffffff".to_string(),
+        ..Default::default()
+    };
+    assert!(!klc_only.needs_streaming(&s_static));
+    assert!(!alc_only.needs_streaming(&s_static));
+    let s_reactive = Settings {
+        effect: "reactive".to_string(),
+        ..s_static.clone()
+    };
+    assert!(!alc_only.needs_streaming(&s_reactive));
+    let s_aurora = Settings {
+        effect: "aurora".to_string(),
+        ..s_static.clone()
+    };
+    assert!(alc_only.needs_streaming(&s_aurora));
+    let mut s_zero_bar = s_aurora.clone();
+    s_zero_bar.bar_brightness = 0.0;
+    assert!(!alc_only.needs_streaming(&s_zero_bar));
+
+    // Direct SteelSeriesBackend dirty-diffing & force=true
+    let sc_white = build_scene(&s_static);
+    klc_only
+        .apply_scene_ex(&sc_white, &s_static, false)
+        .unwrap();
+    alc_only
+        .apply_scene_ex(&sc_white, &s_static, false)
+        .unwrap();
+    assert!(!klc_log.lock().unwrap().is_empty());
+    assert_eq!(
+        alc_log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.opcode == 0x0C)
+            .count(),
+        1
+    );
+
+    klc_log.lock().unwrap().clear();
+    alc_log.lock().unwrap().clear();
+
+    // Repeating identical scene sends 0 HID writes
+    klc_only
+        .apply_scene_ex(&sc_white, &s_static, false)
+        .unwrap();
+    alc_only
+        .apply_scene_ex(&sc_white, &s_static, false)
+        .unwrap();
+    assert!(klc_log.lock().unwrap().is_empty());
+    assert!(alc_log.lock().unwrap().is_empty());
+
+    // force = true sends packets even when unchanged
+    klc_only.apply_scene_ex(&sc_white, &s_static, true).unwrap();
+    alc_only.apply_scene_ex(&sc_white, &s_static, true).unwrap();
+    assert!(klc_log.lock().unwrap().iter().any(|p| p.opcode == 0x0E));
+    assert!(klc_log.lock().unwrap().iter().any(|p| p.opcode == 0x09));
+    assert_eq!(
+        alc_log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.opcode == 0x0C)
+            .count(),
+        1
+    );
+
+    // Silence caching in apply_frame_fast_klc
+    klc_log.lock().unwrap().clear();
+    let silent = RgbFrame::solid((0, 0, 0));
+    klc_only.apply_frame(&silent).unwrap();
+    assert!(!klc_log.lock().unwrap().is_empty());
+    klc_log.lock().unwrap().clear();
+    klc_only.apply_frame(&silent).unwrap();
+    assert!(
+        klc_log.lock().unwrap().is_empty(),
+        "Repeated identical frame on KLC must emit 0 HID reports"
+    );
+    // Restoring MCU scene after apply_frame works even with force=false
+    klc_only
+        .apply_scene_ex(&sc_white, &s_static, false)
+        .unwrap();
+    assert!(!klc_log.lock().unwrap().is_empty());
+
+    // Now test full BackendManager::apply_settings_scoped with mock-HID KLC + ALC
+    let klc_mgr_log = Arc::new(Mutex::new(Vec::new()));
+    let alc_mgr_log = Arc::new(Mutex::new(Vec::new()));
+    let mut mgr = BackendManager::from_backends(vec![
+        Box::new(SteelSeriesBackend::with_writer(
+            klc_dev,
+            Box::new(MockHidWriter {
+                log: klc_mgr_log.clone(),
+            }),
+        )),
+        Box::new(SteelSeriesBackend::with_writer(
+            alc_dev,
+            Box::new(MockHidWriter {
+                log: alc_mgr_log.clone(),
+            }),
+        )),
+    ]);
+
+    mgr.apply_settings_scoped(None, &s_static, false).unwrap();
+    assert!(!klc_mgr_log.lock().unwrap().is_empty());
+    assert_eq!(alc_mgr_log.lock().unwrap().len(), 1);
+
+    let mut cur = s_static.clone();
+    let secondary_steps: [fn(&mut Settings); 4] = [
+        |s| s.lightbar_enabled = false,
+        |s| s.logo_enabled = false,
+        |s| {
+            s.lightbar_enabled = true;
+            s.logo_enabled = true;
+            s.bar_brightness = 0.5;
+        },
+        |s| {
+            s.independent_zones = true;
+            s.bar_color = Some("#ff00ff".to_string());
+        },
+    ];
+
+    for step in secondary_steps {
+        let prev = cur.clone();
+        step(&mut cur);
+        klc_mgr_log.lock().unwrap().clear();
+        alc_mgr_log.lock().unwrap().clear();
+
+        mgr.apply_settings_scoped(Some(&prev), &cur, false).unwrap();
+
+        let klc_pkts = klc_mgr_log.lock().unwrap();
+        assert_eq!(
+            klc_pkts
+                .iter()
+                .filter(|p| matches!(p.opcode, 0x0B | 0x0E | 0x09))
+                .count(),
+            0,
+            "Secondary-only change emitted KLC packets: {:?}",
+            klc_pkts
+        );
+        let alc_pkts = alc_mgr_log.lock().unwrap();
+        assert!(
+            !alc_pkts.is_empty() && alc_pkts.iter().all(|p| p.opcode == 0x0C && p.is_feature),
+            "Expected ONLY 0x0C packets on ALC, got: {:?}",
+            alc_pkts
+        );
+    }
+
+    // Zero-alloc apply_alc_zones_streaming test
+    klc_mgr_log.lock().unwrap().clear();
+    alc_mgr_log.lock().unwrap().clear();
+    let mut s_stream = s_aurora;
+    s_stream.bar_brightness = 0.5;
+    s_stream.logo_enabled = false;
+    mgr.apply_alc_zones_streaming([(200, 100, 50); 6], &s_stream)
+        .unwrap();
+    assert!(klc_mgr_log.lock().unwrap().is_empty());
+    let alc_pkts = alc_mgr_log.lock().unwrap();
+    assert_eq!(alc_pkts.len(), 1);
+    assert_eq!(alc_pkts[0].opcode, 0x0C);
+    // Zone 0 (lightbar) scaled by 0.5 -> (100, 50, 25); Zone 3 (logo) off -> (0, 0, 0)
+    assert_eq!(&alc_pkts[0].bytes[4..8], &[0, 100, 50, 25]);
+    assert_eq!(&alc_pkts[0].bytes[4 + 3 * 4..4 + 4 * 4], &[3, 0, 0, 0]);
+
+    // Runtime KLC state file helper test (0600, O_NOFOLLOW, mismatch detection)
+    let tmp_dir = std::env::temp_dir().join(format!("rrgb_klc_state_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let state_file = tmp_dir.join("rrgb-klc.state");
+    let fake_dev = std::path::Path::new("/dev/hidraw90");
+    let hash = s_static.kbd_state_hash();
+    steelseries_klc::write_klc_runtime_state_to(&state_file, fake_dev, hash).unwrap();
+    let mode = std::fs::metadata(&state_file).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    assert!(steelseries_klc::matches_klc_runtime_state_at(
+        &state_file,
+        fake_dev,
+        hash
+    ));
+    assert!(!steelseries_klc::matches_klc_runtime_state_at(
+        &state_file,
+        fake_dev,
+        hash ^ 1
+    ));
+    // Symlink must be rejected by O_NOFOLLOW
+    let link_file = tmp_dir.join("symlink.state");
+    std::os::unix::fs::symlink(&state_file, &link_file).unwrap();
+    assert!(!steelseries_klc::matches_klc_runtime_state_at(
+        &link_file, fake_dev, hash
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let _ = Capabilities::default();
+}
+
+#[test]
+fn test_backend_manager_apply_settings_scoped_mocks() {
+    use r_rgb::backends::{
+        BackendKind, BackendManager, Capabilities, DiscoveredDevice, RgbBackend,
+    };
+    use std::sync::{Arc, Mutex};
+
+    struct CountingBackend {
+        info: DiscoveredDevice,
+        calls: Arc<Mutex<Vec<bool>>>, // records `force` arg
+    }
+
+    impl RgbBackend for CountingBackend {
+        fn info(&self) -> &DiscoveredDevice {
+            &self.info
+        }
+        fn apply_scene(
+            &mut self,
+            scene: &r_rgb::effects::Scene,
+            settings: &Settings,
+        ) -> std::io::Result<()> {
+            self.apply_scene_ex(scene, settings, false)
+        }
+        fn apply_scene_ex(
+            &mut self,
+            _scene: &r_rgb::effects::Scene,
+            _settings: &Settings,
+            force: bool,
+        ) -> std::io::Result<()> {
+            self.calls.lock().unwrap().push(force);
+            Ok(())
+        }
+        fn apply_frame(&mut self, _frame: &RgbFrame) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let pri_calls = Arc::new(Mutex::new(Vec::new()));
+    let sec_calls = Arc::new(Mutex::new(Vec::new()));
+    let pri = CountingBackend {
+        info: DiscoveredDevice {
+            backend: BackendKind::SteelSeriesKlc,
+            path: "/mock/kbd".into(),
+            vendor_id: 0x1038,
+            product_id: 0x1122,
+            name: "Mock KBD".into(),
+            capabilities: Capabilities {
+                per_key: true,
+                hardware_effects: true,
+                ..Default::default()
+            },
+            writable: true,
+            meta: String::new(),
+        },
+        calls: pri_calls.clone(),
+    };
+    let sec = CountingBackend {
+        info: DiscoveredDevice {
+            backend: BackendKind::SteelSeriesAlc,
+            path: "/mock/alc".into(),
+            vendor_id: 0x1038,
+            product_id: 0x1161,
+            name: "Mock ALC".into(),
+            capabilities: Capabilities {
+                zones: 6,
+                is_lightbar: true,
+                is_logo: true,
+                direct_frames: true,
+                ..Default::default()
+            },
+            writable: true,
+            meta: String::new(),
+        },
+        calls: sec_calls.clone(),
+    };
+
+    let mut mgr = BackendManager::from_backends(vec![Box::new(pri), Box::new(sec)]);
+    let s1 = Settings::default();
+    mgr.apply_settings_scoped(None, &s1, false).unwrap();
+    assert_eq!(pri_calls.lock().unwrap().len(), 1);
+    assert_eq!(sec_calls.lock().unwrap().len(), 1);
+
+    // No-op diff -> 0 calls
+    mgr.apply_settings_scoped(Some(&s1), &s1, false).unwrap();
+    assert_eq!(pri_calls.lock().unwrap().len(), 1);
+    assert_eq!(sec_calls.lock().unwrap().len(), 1);
+
+    // Secondary-only diff -> only secondary called
+    let mut s2 = s1.clone();
+    s2.logo_enabled = false;
+    mgr.apply_settings_scoped(Some(&s1), &s2, false).unwrap();
+    assert_eq!(pri_calls.lock().unwrap().len(), 1);
+    assert_eq!(sec_calls.lock().unwrap().len(), 2);
+
+    // Force = true -> both called with force=true
+    mgr.apply_settings_scoped(Some(&s2), &s2, true).unwrap();
+    assert!(*pri_calls.lock().unwrap().last().unwrap());
+    assert!(*sec_calls.lock().unwrap().last().unwrap());
+}
+
+#[test]
+fn test_backend_audit_fixes() {
+    use r_rgb::backends::{BackendKind, Capabilities, DiscoveredDevice, RgbBackend};
+    use std::sync::{Arc, Mutex};
+
+    let dummy_dev = |backend: BackendKind| DiscoveredDevice {
+        backend,
+        path: "/mock/dev".into(),
+        vendor_id: 0,
+        product_id: 0,
+        name: "Mock".into(),
+        capabilities: Capabilities {
+            direct_frames: true,
+            color: true,
+            zones: 3,
+            ..Default::default()
+        },
+        writable: true,
+        meta: String::new(),
+    };
+
+    // 1. Logitech: cycle/breathing brightness scaling + candle non-color selection
+    {
+        struct MockLogi(Arc<Mutex<Vec<[u8; logitech::HIDPP_LONG_LEN]>>>);
+        impl logitech::LogitechWriter for MockLogi {
+            fn send_report(&mut self, pkt: &[u8; logitech::HIDPP_LONG_LEN]) -> std::io::Result<()> {
+                self.0.lock().unwrap().push(*pkt);
+                Ok(())
+            }
+        }
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut be = logitech::LogitechBackend::with_writer(
+            dummy_dev(BackendKind::LogitechHidpp),
+            false,
+            Some(0x0E),
+            Box::new(MockLogi(log.clone())),
+        );
+        let candle_s = Settings {
+            enabled: true,
+            effect: "candle".to_string(),
+            color: "#00ff00".to_string(), // must be ignored because candle uses_color=false
+            brightness: 0.5,
+            ..Default::default()
+        };
+        be.apply_scene(&build_scene(&candle_s), &candle_s).unwrap();
+        let pkt = log.lock().unwrap()[0];
+        assert_eq!(pkt[5], 0x02); // breathing/candle hardware mode = 0x02
+                                  // Warm amber: R > G > B, NOT pure green (0, 255, 0)
+        assert!(
+            pkt[6] > pkt[7] && pkt[7] >= pkt[8],
+            "Expected warm candle RGB, got {:?}",
+            &pkt[6..9]
+        );
+        assert_eq!(pkt[12], 50, "Expected 50% brightness in breathing packet");
+
+        let spec_s = Settings {
+            effect: "spectrum".to_string(),
+            brightness: 0.4,
+            ..candle_s
+        };
+        be.apply_scene(&build_scene(&spec_s), &spec_s).unwrap();
+        let pkt2 = log.lock().unwrap()[1];
+        assert_eq!(pkt2[5], 3); // set effect byte for cycle is 0x03 at pkt[5]
+        assert_eq!(pkt2[13], 40, "Expected 40% brightness in cycle packet");
+    }
+
+    // 2. Razer: candle non-color, reactive brightness scaling, apply_frame brightness restore after off
+    {
+        struct MockRazer(Arc<Mutex<Vec<[u8; razer::RAZER_REPORT_LEN]>>>);
+        impl razer::RazerWriter for MockRazer {
+            fn send_report(
+                &mut self,
+                report: [u8; razer::RAZER_REPORT_LEN],
+            ) -> std::io::Result<()> {
+                self.0.lock().unwrap().push(report);
+                Ok(())
+            }
+        }
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut be = razer::RazerBackend::with_writer(
+            dummy_dev(BackendKind::RazerChroma),
+            0x1F,
+            Box::new(MockRazer(log.clone())),
+        );
+        let candle_s = Settings {
+            enabled: true,
+            effect: "candle".to_string(),
+            color: "#00ff00".to_string(),
+            brightness: 0.5,
+            ..Default::default()
+        };
+        be.apply_scene(&build_scene(&candle_s), &candle_s).unwrap();
+        let pkts = log.lock().unwrap();
+        let eff_pkt = pkts[1];
+        // Breathing RGB at args[6..9] => report[14..17]
+        assert!(
+            eff_pkt[14] > eff_pkt[15],
+            "Razer candle must ignore green settings.color, got {:?}",
+            &eff_pkt[14..17]
+        );
+        drop(pkts);
+
+        log.lock().unwrap().clear();
+        let react_s = Settings {
+            enabled: true,
+            effect: "reactive".to_string(),
+            highlight: "#ffffff".to_string(),
+            brightness: 0.5,
+            ..Default::default()
+        };
+        be.apply_scene(&build_scene(&react_s), &react_s).unwrap();
+        let react_pkt = log.lock().unwrap()[1];
+        assert!(
+            (126..=130).contains(&react_pkt[14]),
+            "Expected reactive highlight scaled by brightness (~128), got {}",
+            react_pkt[14]
+        );
+
+        // Turn off, then call apply_frame -> must restore non-zero brightness before static_effect_report
+        log.lock().unwrap().clear();
+        let off_s = Settings {
+            enabled: false,
+            ..react_s
+        };
+        be.apply_scene(&build_scene(&off_s), &off_s).unwrap();
+        be.apply_frame(&RgbFrame::solid((200, 100, 50))).unwrap();
+        let pkts = log.lock().unwrap();
+        assert_eq!(pkts[0][7], 0x04); // brightness_report(0)
+        assert_eq!(pkts[0][10], 0);
+        assert_eq!(pkts[1][7], 0x04); // brightness_report(255)
+        assert_eq!(pkts[1][10], 255);
+        assert_eq!(pkts[2][7], 0x02); // static_effect_report
+    }
+
+    // 3. QMK/VIA: WouldBlock retry, candle non-color, apply_frame sets VIA_VAL_EFFECT=1
+    {
+        struct FlakyWrite {
+            fail_count: usize,
+            written: Vec<u8>,
+        }
+        impl std::io::Write for FlakyWrite {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.fail_count > 0 {
+                    self.fail_count -= 1;
+                    return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+                }
+                self.written.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut flaky = FlakyWrite {
+            fail_count: 2,
+            written: Vec::new(),
+        };
+        qmk_via::write_hid_with_retry(&mut flaky, &[1, 2, 3]).unwrap();
+        assert_eq!(flaky.written, vec![1, 2, 3]);
+
+        struct MockQmk {
+            log: Arc<Mutex<Vec<[u8; qmk_via::VIA_REPORT_LEN]>>>,
+        }
+        impl qmk_via::QmkViaWriter for MockQmk {
+            fn send_packet(&mut self, pkt: &[u8; qmk_via::VIA_REPORT_LEN]) -> std::io::Result<()> {
+                self.log.lock().unwrap().push(*pkt);
+                Ok(())
+            }
+        }
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut be = qmk_via::QmkViaBackend::with_writer(
+            dummy_dev(BackendKind::QmkVia),
+            Box::new(MockQmk { log: log.clone() }),
+        );
+        let candle_s = Settings {
+            enabled: true,
+            effect: "candle".to_string(),
+            color: "#00ff00".to_string(),
+            brightness: 1.0,
+            ..Default::default()
+        };
+        be.apply_scene(&build_scene(&candle_s), &candle_s).unwrap();
+        {
+            let pkts = log.lock().unwrap();
+            // First packet sets RGB_MATRIX effect to 13 (candle)
+            assert_eq!(pkts[0][2], qmk_via::VIA_VAL_EFFECT);
+            assert_eq!(pkts[0][3], 13);
+            // Color packet hue must be warm amber/orange (< 45), NOT green (~85)
+            assert_eq!(pkts[3][2], qmk_via::VIA_VAL_COLOR);
+            assert!(
+                pkts[3][3] < 45,
+                "Expected warm hue for candle, got {}",
+                pkts[3][3]
+            );
+        }
+
+        // Now apply_frame after candle must switch VIA_VAL_EFFECT back to 1 (static) once
+        log.lock().unwrap().clear();
+        be.apply_frame(&RgbFrame::solid((255, 0, 0))).unwrap();
+        {
+            let pkts = log.lock().unwrap();
+            assert_eq!(pkts[0][2], qmk_via::VIA_VAL_EFFECT);
+            assert_eq!(pkts[0][3], 1);
+            assert_eq!(pkts[1][2], qmk_via::VIA_VAL_BRIGHTNESS);
+            assert_eq!(pkts[2][2], qmk_via::VIA_VAL_COLOR);
+        }
+        log.lock().unwrap().clear();
+        be.apply_frame(&RgbFrame::solid((0, 0, 255))).unwrap();
+        {
+            let pkts = log.lock().unwrap();
+            assert_eq!(
+                pkts.len(),
+                2,
+                "Second apply_frame must not re-send VIA_VAL_EFFECT"
+            );
+        }
+    }
+
+    // 4. MSI 3-Zone: R5 name, unchanged-frame cache, avoid repeat mode_packet(1)
+    {
+        let entry = HidEntry {
+            dev_path: "/dev/hidraw92".into(),
+            sysfs_path: "/sys/class/hidraw/hidraw92".into(),
+            bus: 0x03,
+            vendor_id: msi_3zone::MSI_3ZONE_VID,
+            product_id: msi_3zone::MSI_3ZONE_PID,
+            hid_id: "0003:1770:FF00".into(),
+            name: "3-Zone".into(),
+            interface: None,
+            report_descriptor: vec![],
+            writable: true,
+        };
+        let dev = msi_3zone::match_entry(&entry).unwrap();
+        assert_eq!(dev.name, "3-Zone Gaming Keyboard");
+        assert!(!dev.name.contains("MSI"));
+
+        struct MockMsi(Arc<Mutex<Vec<[u8; msi_3zone::PACKET_SIZE]>>>);
+        impl msi_3zone::Msi3ZoneWriter for MockMsi {
+            fn send_feature(
+                &mut self,
+                pkt: &mut [u8; msi_3zone::PACKET_SIZE],
+            ) -> std::io::Result<()> {
+                self.0.lock().unwrap().push(*pkt);
+                Ok(())
+            }
+        }
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut be = msi_3zone::Msi3ZoneBackend::with_writer(dev, Box::new(MockMsi(log.clone())));
+        let f1 = RgbFrame::solid((10, 20, 30));
+        be.apply_frame(&f1).unwrap();
+        assert_eq!(log.lock().unwrap().len(), 4); // 3 color + 1 mode(1)
+        log.lock().unwrap().clear();
+        be.apply_frame(&f1).unwrap();
+        assert_eq!(log.lock().unwrap().len(), 0); // cached!
+        let f2 = RgbFrame::solid((40, 50, 60));
+        be.apply_frame(&f2).unwrap();
+        assert_eq!(log.lock().unwrap().len(), 3); // 3 color, NO repeat mode_packet(1)
+    }
+
+    // 5. Corsair: unchanged-frame cache (legacy + bragi)
+    {
+        struct MockCorsair(Arc<Mutex<Vec<[u8; corsair::CORSAIR_PACKET_LEN]>>>);
+        impl corsair::CorsairWriter for MockCorsair {
+            fn send_packet(
+                &mut self,
+                pkt: &[u8; corsair::CORSAIR_PACKET_LEN],
+            ) -> std::io::Result<()> {
+                self.0.lock().unwrap().push(*pkt);
+                Ok(())
+            }
+        }
+        let mut dev = dummy_dev(BackendKind::Corsair);
+        dev.meta = "bragi".into();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut be = corsair::CorsairBackend::with_writer(dev, Box::new(MockCorsair(log.clone())));
+        let f = RgbFrame::solid((1, 2, 3));
+        be.apply_frame(&f).unwrap();
+        assert_eq!(log.lock().unwrap().len(), 1);
+        be.apply_frame(&f).unwrap();
+        assert_eq!(log.lock().unwrap().len(), 1);
+    }
+
+    // 6. Wooting: last-frame cache & column-diffing
+    {
+        struct MockWooting(Arc<Mutex<Vec<[u8; wooting::WOOTING_FEATURE_LEN]>>>);
+        impl wooting::WootingWriter for MockWooting {
+            fn send_feature(
+                &mut self,
+                report: &mut [u8; wooting::WOOTING_FEATURE_LEN],
+            ) -> std::io::Result<()> {
+                self.0.lock().unwrap().push(*report);
+                Ok(())
+            }
+        }
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut be = wooting::WootingBackend::with_writer(
+            dummy_dev(BackendKind::Wooting),
+            Box::new(MockWooting(log.clone())),
+        );
+        let f = RgbFrame::solid((10, 20, 30));
+        be.apply_frame(&f).unwrap();
+        assert_eq!(log.lock().unwrap().len(), 6 * 21 + 1);
+        log.lock().unwrap().clear();
+        be.apply_frame(&f).unwrap();
+        assert_eq!(log.lock().unwrap().len(), 0);
+    }
+
+    // 7. SysfsLed: last-value cache avoids redundant sysfs writes
+    {
+        let dir = std::env::temp_dir().join(format!("rrgb_sysfs_cache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("max_brightness"), "255").unwrap();
+        std::fs::write(dir.join("brightness"), "0").unwrap();
+        std::fs::write(dir.join("multi_intensity"), "0 0 0").unwrap();
+        std::fs::write(dir.join("multi_index"), "red green blue").unwrap();
+
+        let dev = DiscoveredDevice {
+            backend: BackendKind::SysfsLed,
+            path: dir.clone(),
+            vendor_id: 0,
+            product_id: 0,
+            name: "Mock Sysfs".into(),
+            capabilities: Capabilities {
+                color: true,
+                direct_frames: true,
+                zones: 1,
+                ..Default::default()
+            },
+            writable: true,
+            meta: "red green blue".into(),
+        };
+        let mut be = sysfs_leds::SysfsLedBackend::open(dev).unwrap();
+        let f = RgbFrame::solid((11, 22, 33));
+        be.apply_frame(&f).unwrap();
+        // Put sentinel in file; identical apply_frame must skip writing
+        std::fs::write(dir.join("multi_intensity"), "sentinel").unwrap();
+        be.apply_frame(&f).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("multi_intensity")).unwrap(),
+            "sentinel"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

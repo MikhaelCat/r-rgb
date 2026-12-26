@@ -1,22 +1,38 @@
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::{generate, Shell};
 use std::fs;
+use std::io::{Read, Write};
+use std::os::unix::io::RawFd;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::process;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use r_rgb::backends::{discover_all, match_hid_backend, openrgb_sdk, scan_hidraw, BackendManager};
-use r_rgb::effects::{build_scene, Simulator, EFFECTS};
+use r_rgb::effects::{build_scene, RgbFrame, Simulator, EFFECTS};
+use r_rgb::hotkeys::{apply_brightness_action, HotkeyWatcher};
+use r_rgb::ipc::{self, IpcCommand, IpcServer};
 use r_rgb::settings::{
     self, default_config_path, default_profiles_path, format_color, load_app_data, parse_color,
     save_app_data, Settings, DIRECTIONS,
 };
+use r_rgb::BackendKind;
 
 static DAEMON_RUNNING: AtomicBool = AtomicBool::new(true);
+static SIGNAL_PIPE_WR: AtomicI32 = AtomicI32::new(-1);
 
 extern "C" fn handle_signal(_sig: libc::c_int) {
     DAEMON_RUNNING.store(false, Ordering::SeqCst);
+    let fd = SIGNAL_PIPE_WR.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let byte = [1u8; 1];
+        // SAFETY: `write` on a non-blocking pipe FD is async-signal-safe.
+        unsafe {
+            let _ = libc::write(fd, byte.as_ptr() as *const libc::c_void, 1);
+        }
+    }
 }
 
 #[derive(Parser, Debug)]
@@ -73,9 +89,9 @@ enum Commands {
     },
     /// Run background animation daemon (0% CPU idle on MCU-offloaded keyboards)
     Daemon {
-        /// Target frame rate for software-streamed backends (1-60)
-        #[arg(long, default_value_t = 24)]
-        fps: u32,
+        /// Target frame rate for software-streamed backends (1-60; defaults to config fps)
+        #[arg(long)]
+        fps: Option<u32>,
     },
     /// Render a live 24-bit ANSI keyboard preview in the terminal
     Preview {
@@ -133,7 +149,7 @@ enum Commands {
         #[arg(long)]
         wave_size: Option<f32>,
 
-        /// Dedicated color for lightbar / dragon logo (enables independent zones)
+        /// Dedicated color for lightbar / emblem logo (enables independent zones)
         #[arg(long)]
         bar_color: Option<String>,
 
@@ -141,20 +157,125 @@ enum Commands {
         #[arg(long)]
         independent_zones: Option<bool>,
 
-        /// Enable or disable secondary lightbar / logo zone (true/false)
+        /// Enable or disable secondary lightbar strip (true/false)
         #[arg(long)]
         lightbar: Option<bool>,
+
+        /// Enable or disable lid / emblem logo lighting (true/false)
+        #[arg(long)]
+        logo: Option<bool>,
+
+        /// Keyboard brightness scale (0-100)
+        #[arg(long)]
+        kbd_brightness: Option<f32>,
+
+        /// Lightbar & logo brightness scale (0-100)
+        #[arg(long)]
+        bar_brightness: Option<f32>,
+
+        /// Brightness balance between keyboard and lightbar/logo (-100..100)
+        #[arg(long, allow_hyphen_values = true)]
+        zone_balance: Option<f32>,
 
         /// Save settings even if no device is currently connected
         #[arg(long)]
         save_only: bool,
     },
-    /// Adjust lighting brightness (0-100, +N, -N, up, down, max, min, toggle)
+    /// Adjust lighting brightness (0-100, +N, -N, up, down, max, min, toggle, cycle)
     Brightness {
-        /// Value: 0-100, +N, -N, up, down, max, min, or toggle
+        /// Value: 0-100, +N, -N, up, down, max, min, toggle, or cycle
         #[arg(allow_hyphen_values = true)]
         value: Option<String>,
+
+        /// Keyboard zone brightness scale (0-100, compensates Fn+F8 offset)
+        #[arg(long)]
+        kbd: Option<f32>,
+
+        /// Lightbar & logo zone brightness scale (0-100, compensates Fn+F8 offset)
+        #[arg(long)]
+        bar: Option<f32>,
+
+        /// Brightness balance between keyboard and lightbar/logo (-100..100)
+        #[arg(long, allow_hyphen_values = true)]
+        balance: Option<f32>,
+
+        /// Reset per-zone calibration back to 100% / 100% (balance 0)
+        #[arg(long)]
+        reset_zones: bool,
+
+        /// Save settings even if no device is currently connected
+        #[arg(long)]
+        save_only: bool,
     },
+}
+
+fn parse_brightness_target(
+    enabled: bool,
+    brightness: f32,
+    val_str: &str,
+) -> Result<(bool, f32), String> {
+    let v = val_str.trim().to_lowercase();
+    if v == "cycle" {
+        return Ok(apply_brightness_action(
+            enabled,
+            brightness,
+            r_rgb::hotkeys::BrightnessAction::Cycle,
+        ));
+    }
+
+    let current_pct = if enabled {
+        (brightness * 100.0).round()
+    } else {
+        0.0
+    };
+
+    let parse_delta = |raw: &str, sign: f32| -> Result<f32, String> {
+        let step: f32 = raw
+            .trim()
+            .parse()
+            .ok()
+            .filter(|n: &f32| n.is_finite() && *n >= 0.0)
+            .ok_or_else(|| {
+                format!(
+                    "Invalid brightness step '{}'. Use +N or -N where N >= 0.",
+                    val_str
+                )
+            })?;
+        Ok(current_pct + sign * step)
+    };
+
+    let new_pct = match v.as_str() {
+        "up" => current_pct + 10.0,
+        "down" => current_pct - 10.0,
+        "max" => 100.0,
+        "min" => 5.0,
+        "toggle" => {
+            if enabled && brightness > 0.0 {
+                0.0
+            } else {
+                100.0
+            }
+        }
+        _ if v.starts_with('+') => parse_delta(&v[1..], 1.0)?,
+        _ if v.starts_with('-') => parse_delta(&v[1..], -1.0)?,
+        _ => v
+            .parse::<f32>()
+            .ok()
+            .filter(|n| n.is_finite())
+            .ok_or_else(|| {
+                format!(
+                    "Invalid brightness value '{}'. Use 0-100, +N, -N, up, down, max, min, toggle, or cycle.",
+                    val_str
+                )
+            })?,
+    };
+
+    let clamped = new_pct.clamp(0.0, 100.0);
+    if clamped == 0.0 {
+        Ok((false, 0.0))
+    } else {
+        Ok((true, clamped / 100.0))
+    }
 }
 
 fn describe(s: &Settings) {
@@ -183,8 +304,20 @@ fn describe(s: &Settings) {
         ));
     }
     parts.push(format!("brightness {}%", (s.brightness * 100.0).round()));
-    if !s.lightbar_enabled {
+    let (km, sm) = s.zoned_relative_factors();
+    if (km - 1.0).abs() > 0.005 || (sm - 1.0).abs() > 0.005 {
+        parts.push(format!(
+            "zones {}%/{}%",
+            (km * 100.0).round(),
+            (sm * 100.0).round()
+        ));
+    }
+    if !s.lightbar_enabled && !s.logo_enabled {
+        parts.push("lightbar & logo off".to_string());
+    } else if !s.lightbar_enabled {
         parts.push("lightbar off".to_string());
+    } else if !s.logo_enabled {
+        parts.push("logo off".to_string());
     } else if s.independent_zones {
         let bar = s.bar_color.as_deref().unwrap_or(&s.color);
         parts.push(format!("lightbar {}", bar));
@@ -192,32 +325,10 @@ fn describe(s: &Settings) {
     println!("Lighting: {}", parts.join(", "));
 }
 
-fn apply_with_manager(
-    manager: &mut BackendManager,
-    settings: &Settings,
-) -> Result<(), Box<dyn std::error::Error>> {
-    if settings.independent_zones || !settings.lightbar_enabled {
-        let mut bar_settings = settings.clone();
-        bar_settings.enabled = settings.enabled && settings.lightbar_enabled;
-        if settings.independent_zones {
-            bar_settings.effect = "static".to_string();
-            bar_settings.color = settings
-                .bar_color
-                .clone()
-                .unwrap_or_else(|| settings.color.clone());
-        }
-        let kb_scene = build_scene(settings);
-        let bar_scene = build_scene(&bar_settings);
-        manager.apply_scenes_zoned(&kb_scene, settings, &bar_scene, &bar_settings)?;
-    } else {
-        let scene = build_scene(settings);
-        manager.apply_scene(&scene, settings)?;
-    }
-    Ok(())
-}
-
-fn apply_settings(
-    settings: &Settings,
+fn apply_settings_scoped_cli(
+    prev: Option<&Settings>,
+    next: &Settings,
+    force: bool,
     quiet: bool,
     wait_secs: u64,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -225,11 +336,11 @@ fn apply_settings(
     let max_wait = Duration::from_secs(wait_secs);
 
     loop {
-        match BackendManager::load_all(settings) {
+        match BackendManager::load_all(next) {
             Ok(mut manager) => {
-                apply_with_manager(&mut manager, settings)?;
+                manager.apply_settings_scoped(prev, next, force)?;
                 if !quiet {
-                    describe(settings);
+                    describe(next);
                 }
                 return Ok(());
             }
@@ -241,6 +352,243 @@ fn apply_settings(
             }
         }
     }
+}
+
+fn can_skip_klc_standalone(prev: &Settings, next: &Settings) -> bool {
+    if !prev.kbd_effective_eq(next) {
+        return false;
+    }
+    let klc_devs: Vec<_> = discover_all(next)
+        .into_iter()
+        .filter(|d| d.backend == BackendKind::SteelSeriesKlc)
+        .collect();
+    if klc_devs.is_empty() {
+        return false;
+    }
+    let hash = prev.kbd_state_hash();
+    klc_devs
+        .iter()
+        .all(|d| r_rgb::backends::steelseries_klc::matches_klc_runtime_state(&d.path, hash))
+}
+
+fn apply_settings_via_daemon_or_direct(
+    prev: Option<&Settings>,
+    next: &Settings,
+    config_path: &Path,
+    force: bool,
+    save_on_direct: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if ipc::is_daemon_active() {
+        let existed = config_path.exists();
+        if save_on_direct {
+            settings::save(next, config_path)?;
+        }
+        let res = if force {
+            ipc::notify_apply_force()
+        } else {
+            ipc::notify_apply()
+        };
+        if res.is_ok() {
+            describe(next);
+            return Ok(());
+        }
+        // Daemon IPC failed — fall back to direct apply, restoring previous config if direct apply also fails.
+        let eff_prev = if force {
+            None
+        } else {
+            prev.filter(|p| can_skip_klc_standalone(p, next))
+        };
+        match apply_settings_scoped_cli(eff_prev, next, force, false, 0) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                if save_on_direct {
+                    if let Some(p) = prev.filter(|_| existed) {
+                        let _ = settings::save(p, config_path);
+                    }
+                }
+                return Err(e);
+            }
+        }
+    }
+
+    let eff_prev = if force {
+        None
+    } else {
+        prev.filter(|p| can_skip_klc_standalone(p, next))
+    };
+    apply_settings_scoped_cli(eff_prev, next, force, false, 0)?;
+    if save_on_direct {
+        let _ = settings::save(next, config_path);
+    }
+    Ok(())
+}
+
+fn push_dbus_str(out: &mut Vec<u8>, s: &str) {
+    let b = s.as_bytes();
+    out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+    out.extend_from_slice(b);
+    out.push(0);
+}
+
+fn pad_to_8(buf: &mut Vec<u8>) {
+    while !buf.len().is_multiple_of(8) {
+        buf.push(0);
+    }
+}
+
+fn build_dbus_call(serial: u32, member: &str, body_str: Option<&str>) -> Vec<u8> {
+    let mut body = Vec::new();
+    if let Some(arg) = body_str {
+        push_dbus_str(&mut body, arg);
+    }
+
+    let mut fields = Vec::new();
+    // 1: PATH ("/org/freedesktop/DBus")
+    fields.extend_from_slice(&[1, 1, b'o', 0]);
+    push_dbus_str(&mut fields, "/org/freedesktop/DBus");
+    // 2: INTERFACE ("org.freedesktop.DBus")
+    pad_to_8(&mut fields);
+    fields.extend_from_slice(&[2, 1, b's', 0]);
+    push_dbus_str(&mut fields, "org.freedesktop.DBus");
+    // 3: MEMBER
+    pad_to_8(&mut fields);
+    fields.extend_from_slice(&[3, 1, b's', 0]);
+    push_dbus_str(&mut fields, member);
+    // 6: DESTINATION ("org.freedesktop.DBus")
+    pad_to_8(&mut fields);
+    fields.extend_from_slice(&[6, 1, b's', 0]);
+    push_dbus_str(&mut fields, "org.freedesktop.DBus");
+    // 8: SIGNATURE ("s") if body present
+    if body_str.is_some() {
+        pad_to_8(&mut fields);
+        fields.extend_from_slice(&[8, 1, b'g', 0, 1, b's', 0]);
+    }
+
+    let mut msg = Vec::with_capacity(16 + fields.len() + body.len() + 8);
+    msg.extend_from_slice(&[b'l', 1, 0, 1]);
+    msg.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    msg.extend_from_slice(&serial.to_le_bytes());
+    msg.extend_from_slice(&(fields.len() as u32).to_le_bytes());
+    msg.extend_from_slice(&fields);
+    pad_to_8(&mut msg);
+    msg.extend_from_slice(&body);
+    msg
+}
+
+fn read_dbus_u32(bytes: &[u8], off: usize, le: bool) -> Option<u32> {
+    let slice: [u8; 4] = bytes.get(off..off + 4)?.try_into().ok()?;
+    Some(if le {
+        u32::from_le_bytes(slice)
+    } else {
+        u32::from_be_bytes(slice)
+    })
+}
+
+fn probe_dbus_name_has_owner(service: &str) -> Option<bool> {
+    let mut stream = UnixStream::connect("/run/dbus/system_bus_socket").ok()?;
+    let timeout = Some(Duration::from_millis(300));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    let uid_str = unsafe { libc::geteuid() }.to_string();
+    let mut uid_hex = String::with_capacity(uid_str.len() * 2);
+    for b in uid_str.bytes() {
+        use std::fmt::Write;
+        let _ = write!(uid_hex, "{:02x}", b);
+    }
+    let auth = format!("\0AUTH EXTERNAL {}\r\n", uid_hex);
+    stream.write_all(auth.as_bytes()).ok()?;
+
+    let mut line = Vec::with_capacity(64);
+    let mut ch = [0u8; 1];
+    while line.len() < 256 {
+        stream.read_exact(&mut ch).ok()?;
+        line.push(ch[0]);
+        if line.ends_with(b"\r\n") {
+            break;
+        }
+    }
+    if !line.starts_with(b"OK ") {
+        return None;
+    }
+    stream.write_all(b"BEGIN\r\n").ok()?;
+
+    let hello = build_dbus_call(1, "Hello", None);
+    let query = build_dbus_call(2, "NameHasOwner", Some(service));
+    stream.write_all(&hello).ok()?;
+    stream.write_all(&query).ok()?;
+
+    for _ in 0..8 {
+        let mut hdr = [0u8; 16];
+        stream.read_exact(&mut hdr).ok()?;
+        let le = match hdr[0] {
+            b'l' => true,
+            b'B' => false,
+            _ => return None,
+        };
+        let msg_type = hdr[1];
+        let body_len = read_dbus_u32(&hdr, 4, le)? as usize;
+        let fields_len = read_dbus_u32(&hdr, 12, le)? as usize;
+        if fields_len > 65536 || body_len > 65536 {
+            return None;
+        }
+        let padded_fields = (fields_len + 7) & !7;
+        let mut rest = vec![0u8; padded_fields + body_len];
+        stream.read_exact(&mut rest).ok()?;
+
+        // Check header fields for REPLY_SERIAL (code 5, sig "u")
+        let mut pos = 0usize;
+        let mut reply_serial = None;
+        while pos + 4 <= fields_len {
+            pos = (pos + 7) & !7;
+            if pos + 4 > fields_len {
+                break;
+            }
+            let code = rest[pos];
+            let sig_len = rest[pos + 1] as usize;
+            let sig_start = pos + 2;
+            let sig_end = sig_start + sig_len;
+            if sig_end >= fields_len {
+                break;
+            }
+            let val_pos = sig_end + 1;
+            if code == 5 && sig_len == 1 && rest[sig_start] == b'u' {
+                let aligned = (val_pos + 3) & !3;
+                if aligned + 4 <= fields_len {
+                    reply_serial = read_dbus_u32(&rest, aligned, le);
+                }
+                break;
+            }
+            // Skip common header field types ("o", "s", "g", "u")
+            pos = match &rest[sig_start..sig_end] {
+                b"u" => ((val_pos + 3) & !3) + 4,
+                b"o" | b"s" => {
+                    let aligned = (val_pos + 3) & !3;
+                    match read_dbus_u32(&rest, aligned, le) {
+                        Some(slen) => aligned + 4 + slen as usize + 1,
+                        None => break,
+                    }
+                }
+                b"g" => {
+                    if val_pos < fields_len {
+                        val_pos + 1 + rest[val_pos] as usize + 1
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            };
+        }
+
+        if reply_serial == Some(2) {
+            if msg_type == 2 && body_len >= 4 {
+                return read_dbus_u32(&rest, padded_fields, le).map(|v| v != 0);
+            }
+            return Some(false);
+        }
+    }
+    None
 }
 
 fn has_executable(name: &str) -> bool {
@@ -357,9 +705,57 @@ fn run_check(settings: &Settings) {
         println!("  [{}] {}", if ok { "+" } else { "-" }, tool);
     }
 
+    println!("\n=== Hardware Brightness Sync (EC / D-Bus, read-only) ===");
+    let msi_ec_sysfs = Path::new("/sys/devices/platform/msi-ec").exists();
+    println!(
+        "  [{}] /sys/devices/platform/msi-ec: {}",
+        if msi_ec_sysfs { "+" } else { "-" },
+        if msi_ec_sysfs {
+            "present"
+        } else {
+            "not loaded"
+        }
+    );
+    match probe_dbus_name_has_owner("BeardOverflow.msi_ec") {
+        Some(true) => println!("  [+] D-Bus BeardOverflow.msi_ec: available"),
+        Some(false) => println!("  [-] D-Bus BeardOverflow.msi_ec: not available"),
+        None => println!("  [-] D-Bus BeardOverflow.msi_ec: system bus unreachable"),
+    }
+    let acpi_profile_path = Path::new("/sys/firmware/acpi/platform_profile");
+    if acpi_profile_path.exists() {
+        let cur = std::fs::read_to_string(acpi_profile_path)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        println!("  [+] ACPI platform_profile: {}", cur);
+    } else {
+        println!("  [-] ACPI platform_profile: not exposed (Super Battery EC toggle unavailable)");
+    }
+
     if devs.iter().any(|d| !d.writable) {
         println!("\nHint: Some devices are not writable. Install packaging/50-rrgb.rules and run:");
         println!("  sudo udevadm control --reload && sudo udevadm trigger");
+    }
+
+    let has_kbd = devs
+        .iter()
+        .any(|d| !d.capabilities.is_lightbar && !d.capabilities.is_logo);
+    let has_secondary = devs
+        .iter()
+        .any(|d| d.capabilities.is_lightbar || d.capabilities.is_logo);
+    if has_kbd && has_secondary {
+        println!("\nMulti-Zone Sync Tip:");
+        println!("  - Animated effects keep secondary lightbar/logo zones synced when running");
+        println!("    either 'rrgb daemon' or 'rrgb gui'.");
+        println!("  - If hardware Fn+F8 brightness steps are locked out of phase between");
+        println!("    keyboard and lightbar/logo (e.g. 100% vs ~15%, or 80% vs 0%), a");
+        println!("    constant 5-step EC phase offset cannot align via normal Fn+F8 taps:");
+        println!("      * Hardware EC resync: full EC reset (power off, unplug AC, hold power");
+        println!("        button 25-30s) or Super Battery toggle when msi-ec is available.");
+        println!("      * Instant software match in rrgb (no reboot):");
+        println!("          - At current 100% / ~15%: 'rrgb brightness --kbd 15'");
+        println!("          - Tap Fn+F8 to ~50% kbd / 100% bar, then 'rrgb brightness --bar 50'");
+        println!("        (or use the 100:15 / 50:100 sync presets in 'rrgb gui').");
     }
 }
 
@@ -428,66 +824,460 @@ fn run_preview(
     println!("\x1b[?25h\x1b[0m");
 }
 
-fn run_daemon(fps: u32, backend_filter: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
+struct SignalPipe {
+    read_fd: RawFd,
+    write_fd: RawFd,
+}
+
+impl SignalPipe {
+    fn new() -> std::io::Result<Self> {
+        let mut fds = [-1i32; 2];
+        // SAFETY: `fds` points to a 2-element `c_int` array.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        SIGNAL_PIPE_WR.store(fds[1], Ordering::Relaxed);
+        Ok(Self {
+            read_fd: fds[0],
+            write_fd: fds[1],
+        })
+    }
+
+    fn drain(&self) {
+        let mut buf = [0u8; 64];
+        loop {
+            // SAFETY: `self.read_fd` is a valid non-blocking pipe read descriptor.
+            let n = unsafe {
+                libc::read(
+                    self.read_fd,
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    buf.len(),
+                )
+            };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
+}
+
+impl Drop for SignalPipe {
+    fn drop(&mut self) {
+        SIGNAL_PIPE_WR.store(-1, Ordering::Relaxed);
+        // SAFETY: `read_fd` and `write_fd` are valid open descriptors owned by `SignalPipe`.
+        unsafe {
+            libc::close(self.read_fd);
+            libc::close(self.write_fd);
+        }
+    }
+}
+
+struct InotifyWatcher {
+    fd: RawFd,
+}
+
+impl InotifyWatcher {
+    fn watch_config_dir(dir: &Path) -> std::io::Result<Self> {
+        fs::create_dir_all(dir)?;
+        // SAFETY: valid flags for `inotify_init1`.
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let c_dir = std::ffi::CString::new(dir.to_string_lossy().as_bytes()).map_err(|_| {
+            unsafe { libc::close(fd) };
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid config dir path")
+        })?;
+        // SAFETY: `fd` is open and `c_dir` is a valid NUL-terminated path.
+        let wd = unsafe {
+            libc::inotify_add_watch(
+                fd,
+                c_dir.as_ptr(),
+                libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE,
+            )
+        };
+        if wd < 0 {
+            let err = std::io::Error::last_os_error();
+            // SAFETY: `fd` is owned and must be closed on watch failure.
+            unsafe { libc::close(fd) };
+            return Err(err);
+        }
+        Ok(Self { fd })
+    }
+
+    /// Drain pending inotify events and return `true` if `settings.json` changed (or queue overflowed).
+    fn drain_settings_changed(&self) -> bool {
+        #[repr(C, align(8))]
+        struct Buf([u8; 4096]);
+
+        let mut buf = Buf([0u8; 4096]);
+        let hdr_size = std::mem::size_of::<libc::inotify_event>();
+        let mut settings_changed = false;
+
+        loop {
+            // SAFETY: `self.fd` is a valid non-blocking inotify descriptor.
+            let n = unsafe {
+                libc::read(
+                    self.fd,
+                    buf.0.as_mut_ptr() as *mut libc::c_void,
+                    buf.0.len(),
+                )
+            };
+            if n <= 0 {
+                break;
+            }
+            let total = n as usize;
+            let mut off = 0usize;
+            while off + hdr_size <= total {
+                // SAFETY: `off + hdr_size <= total` and `read_unaligned` handles alignment.
+                let ev: libc::inotify_event = unsafe {
+                    std::ptr::read_unaligned(buf.0[off..].as_ptr() as *const libc::inotify_event)
+                };
+                if (ev.mask & libc::IN_Q_OVERFLOW) != 0 {
+                    settings_changed = true;
+                }
+                let name_len = ev.len as usize;
+                let next_off = off.saturating_add(hdr_size).saturating_add(name_len);
+                if next_off > total {
+                    break;
+                }
+                if name_len > 0 {
+                    let raw_name = &buf.0[off + hdr_size..next_off];
+                    let end = raw_name
+                        .iter()
+                        .position(|&b| b == 0)
+                        .unwrap_or(raw_name.len());
+                    if &raw_name[..end] == b"settings.json" {
+                        settings_changed = true;
+                    }
+                }
+                off = next_off;
+            }
+        }
+        settings_changed
+    }
+}
+
+impl Drop for InotifyWatcher {
+    fn drop(&mut self) {
+        // SAFETY: `self.fd` is a valid open inotify descriptor.
+        unsafe {
+            libc::close(self.fd);
+        }
+    }
+}
+
+fn has_non_alc_streaming_backend(mgr: &BackendManager) -> bool {
+    mgr.devices().iter().any(|d| {
+        d.backend != BackendKind::SteelSeriesAlc
+            && d.backend != BackendKind::SteelSeriesKlc
+            && !d.capabilities.hardware_effects
+            && d.capabilities.direct_frames
+    })
+}
+
+const DAEMON_BACKOFF_MS: [u64; 5] = [500, 1000, 2000, 5000, 15000];
+
+struct DaemonHw {
+    backoff_idx: usize,
+    next_reconnect_at: Instant,
+    last_applied: Option<Settings>,
+    manager: Option<BackendManager>,
+    sim: Option<Simulator>,
+    needs_stream: bool,
+    non_alc_streaming: bool,
+    reusable_frame: RgbFrame,
+    next_frame_at: Instant,
+}
+
+impl DaemonHw {
+    fn new(now: Instant) -> Self {
+        Self {
+            backoff_idx: 0,
+            next_reconnect_at: now,
+            last_applied: None,
+            manager: None,
+            sim: None,
+            needs_stream: false,
+            non_alc_streaming: false,
+            reusable_frame: RgbFrame::solid((0, 0, 0)),
+            next_frame_at: now,
+        }
+    }
+
+    fn mark_disconnected(&mut self) {
+        self.manager = None;
+        self.sim = None;
+        self.needs_stream = false;
+        self.non_alc_streaming = false;
+        self.last_applied = None;
+        self.next_reconnect_at =
+            Instant::now() + Duration::from_millis(DAEMON_BACKOFF_MS[self.backoff_idx]);
+        self.backoff_idx = (self.backoff_idx + 1).min(DAEMON_BACKOFF_MS.len() - 1);
+    }
+
+    fn sync_hardware(&mut self, effective: &Settings, force: bool) -> Result<(), String> {
+        if self.manager.is_none() {
+            match BackendManager::load_all(effective) {
+                Ok(mgr) => {
+                    self.manager = Some(mgr);
+                    self.backoff_idx = 0;
+                }
+                Err(e) => {
+                    self.mark_disconnected();
+                    return Err(e.to_string());
+                }
+            }
+        }
+
+        if let Some(ref mut mgr) = self.manager {
+            if !force && self.last_applied.as_ref() == Some(effective) {
+                return Ok(());
+            }
+            match mgr.apply_settings_scoped_daemon(self.last_applied.as_ref(), effective, force) {
+                Ok(()) => {
+                    self.last_applied = Some(effective.clone());
+                    self.needs_stream = mgr.needs_streaming(effective);
+                    self.non_alc_streaming =
+                        self.needs_stream && has_non_alc_streaming_backend(mgr);
+                    self.sim = if self.needs_stream {
+                        Some(Simulator::new(build_scene(effective)))
+                    } else {
+                        None
+                    };
+                    self.next_frame_at = Instant::now();
+                    // SAFETY: `malloc_trim(0)` returns freed heap arenas back to the OS.
+                    unsafe {
+                        libc::malloc_trim(0);
+                    }
+                    Ok(())
+                }
+                Err(e) => {
+                    self.mark_disconnected();
+                    Err(e.to_string())
+                }
+            }
+        } else {
+            Err("no RGB devices available".to_string())
+        }
+    }
+
+    fn stream_tick(&mut self, elapsed: f32, effective: &Settings, frame_interval: Duration) {
+        let res = match (&mut self.manager, &self.sim) {
+            (Some(ref mut mgr), Some(ref s)) => {
+                if self.non_alc_streaming {
+                    s.render_frame_into(elapsed, &mut self.reusable_frame);
+                    mgr.apply_streaming_frame_with_zones(&self.reusable_frame, effective)
+                } else {
+                    mgr.apply_alc_zones_streaming(s.render_alc_zones(elapsed), effective)
+                }
+            }
+            _ => return,
+        };
+        if res.is_err() {
+            self.mark_disconnected();
+        } else {
+            self.next_frame_at += frame_interval;
+            let now = Instant::now();
+            if self.next_frame_at < now {
+                self.next_frame_at = now + frame_interval;
+            }
+        }
+    }
+}
+
+fn run_daemon(
+    fps_override: Option<u32>,
+    backend_filter: Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Acquire advisory daemon lock BEFORE unlinking/binding IPC socket so a duplicate daemon cannot hijack it.
+    let _daemon_lock = r_rgb::backends::try_acquire_daemon_lock().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "Another rrgb daemon instance is already running",
+        )
+    })?;
+
     let config_path = default_config_path();
-    let frame_dt = Duration::from_millis((1000 / fps.clamp(1, 60)) as u64);
+    let config_dir = config_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(settings::config_dir);
+    let inotify = InotifyWatcher::watch_config_dir(&config_dir)?;
+    let mut ipc_server = IpcServer::bind_default()?;
+    let mut hotkeys = HotkeyWatcher::open_all();
+    let sig_pipe = SignalPipe::new()?;
 
     DAEMON_RUNNING.store(true, Ordering::SeqCst);
-    // SAFETY: `handle_signal` is async-signal-safe (only stores to an AtomicBool).
+    // SAFETY: `handle_signal` is async-signal-safe (only stores AtomicBool & writes 1 byte to non-blocking pipe).
     unsafe {
         libc::signal(libc::SIGINT, handle_signal as *const () as usize);
         libc::signal(libc::SIGTERM, handle_signal as *const () as usize);
     }
 
-    let mut last_mtime: Option<SystemTime> = None;
-    let mut manager: Option<BackendManager> = None;
-    let mut sim: Option<Simulator> = None;
-    let mut needs_stream = false;
+    let mut current = settings::load(&config_path);
+    if backend_filter.is_some() {
+        current.backend = backend_filter.clone();
+    }
+    let mut transient_override: Option<Settings> = None;
     let start = Instant::now();
+    let mut hw = DaemonHw::new(start);
+    let mut paused_prev = false;
+    let mut pollfds: Vec<libc::pollfd> = Vec::with_capacity(16 + hotkeys.device_count());
 
     println!(
-        "rrgb daemon started (target {} fps, 0% CPU idle for MCU-offloaded keyboards).",
-        fps.clamp(1, 60)
+        "rrgb daemon started (hotkey sync: {} input device(s), event-driven IPC + inotify, 0% idle on hardware-offloaded setups).",
+        hotkeys.device_count()
     );
 
-    while DAEMON_RUNNING.load(Ordering::SeqCst) {
-        let cur_mtime = fs::metadata(&config_path).and_then(|m| m.modified()).ok();
-        let changed = cur_mtime != last_mtime || manager.is_none();
+    // Initial startup sync
+    let _ = hw.sync_hardware(&current, true);
 
-        if changed {
-            last_mtime = cur_mtime;
-            let mut current = settings::load(&config_path);
+    while DAEMON_RUNNING.load(Ordering::SeqCst) {
+        let paused = ipc_server.is_paused();
+        if paused_prev && !paused {
+            transient_override = None;
+            current = settings::load(&config_path);
             if backend_filter.is_some() {
                 current.backend = backend_filter.clone();
             }
+            let _ = hw.sync_hardware(&current, true);
+        }
+        paused_prev = paused;
 
-            if let Ok(mut mgr) = BackendManager::load_all(&current) {
-                let _ = apply_with_manager(&mut mgr, &current);
-                needs_stream = mgr.needs_streaming(&current);
-                sim = if needs_stream {
-                    Some(Simulator::new(build_scene(&current)))
-                } else {
-                    None
-                };
-                manager = Some(mgr);
-            } else {
-                manager = None;
-                sim = None;
-                needs_stream = false;
-            }
+        if hw.manager.is_none() && Instant::now() >= hw.next_reconnect_at {
+            let effective = transient_override.as_ref().unwrap_or(&current).clone();
+            let _ = hw.sync_hardware(&effective, true);
         }
 
-        if needs_stream {
-            if let (Some(ref mut mgr), Some(ref s)) = (&mut manager, &sim) {
-                let frame = s.render_frame(start.elapsed().as_secs_f32());
-                if mgr.apply_frame(&frame).is_err() {
-                    manager = None;
-                }
+        let effective = transient_override.as_ref().unwrap_or(&current);
+        let target_fps = fps_override.unwrap_or(effective.fps).clamp(1, 60);
+        let frame_interval = Duration::from_millis((1000 / target_fps).max(1) as u64);
+
+        if hw.manager.is_some() && hw.needs_stream && !paused && Instant::now() >= hw.next_frame_at
+        {
+            hw.stream_tick(start.elapsed().as_secs_f32(), effective, frame_interval);
+        }
+
+        let timeout_ms: i32 = if hw.manager.is_some() {
+            if !hw.needs_stream || paused {
+                -1 // 0% CPU, 0 wakeups!
+            } else {
+                hw.next_frame_at
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .clamp(1, 1000) as i32
             }
-            thread::sleep(frame_dt);
         } else {
-            // MCU-offloaded or static lighting: idle sleep watching config changes
-            thread::sleep(Duration::from_millis(500));
+            hw.next_reconnect_at
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .clamp(100, 15000) as i32
+        };
+
+        pollfds.clear();
+        pollfds.push(libc::pollfd {
+            fd: sig_pipe.read_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        pollfds.push(libc::pollfd {
+            fd: inotify.fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        pollfds.push(libc::pollfd {
+            fd: ipc_server.listener_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        let clients_start = pollfds.len();
+        ipc_server.append_client_pollfds(&mut pollfds);
+        let clients_end = pollfds.len();
+        let hotkeys_start = pollfds.len();
+        hotkeys.append_pollfds(&mut pollfds);
+
+        // SAFETY: `pollfds` holds valid open descriptors for the duration of `poll`.
+        let ready = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as _, timeout_ms) };
+        if ready < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(Box::new(err));
+        }
+        if ready == 0 {
+            continue;
+        }
+
+        if (pollfds[0].revents & libc::POLLIN) != 0 {
+            sig_pipe.drain();
+            break;
+        }
+
+        let mut reload_from_disk = false;
+        if (pollfds[1].revents & libc::POLLIN) != 0 && inotify.drain_settings_changed() {
+            reload_from_disk = true;
+        }
+
+        if (pollfds[2].revents & libc::POLLIN) != 0 {
+            ipc_server.accept_pending();
+        }
+
+        if clients_end > clients_start {
+            ipc_server.process_clients(&pollfds[clients_start..clients_end], |cmd| match cmd {
+                IpcCommand::Ping => Ok(()),
+                IpcCommand::HoldPause => Ok(()),
+                IpcCommand::Apply => {
+                    transient_override = None;
+                    reload_from_disk = false;
+                    current = settings::load(&config_path);
+                    if backend_filter.is_some() {
+                        current.backend = backend_filter.clone();
+                    }
+                    hw.sync_hardware(&current, false)
+                }
+                IpcCommand::ApplyForce => {
+                    transient_override = None;
+                    reload_from_disk = false;
+                    current = settings::load(&config_path);
+                    if backend_filter.is_some() {
+                        current.backend = backend_filter.clone();
+                    }
+                    hw.sync_hardware(&current, true)
+                }
+                IpcCommand::ApplyTransient(mut transient) => {
+                    if backend_filter.is_some() {
+                        transient.backend = backend_filter.clone();
+                    }
+                    let res = hw.sync_hardware(&transient, false);
+                    if res.is_ok() {
+                        transient_override = Some(*transient);
+                    }
+                    res
+                }
+            });
+        }
+
+        if reload_from_disk {
+            transient_override = None;
+            current = settings::load(&config_path);
+            if backend_filter.is_some() {
+                current.backend = backend_filter.clone();
+            }
+            let _ = hw.sync_hardware(&current, false);
+        }
+
+        if let Some(action) = hotkeys.drain_ready_pollfds(&pollfds[hotkeys_start..]) {
+            transient_override = None;
+            let (new_enabled, new_bright) =
+                apply_brightness_action(current.enabled, current.brightness, action);
+            current.enabled = new_enabled;
+            current.brightness = new_bright;
+            let _ = settings::save(&current, &config_path);
+            // Drain the inotify event caused by our own save so we don't double-reload
+            let _ = inotify.drain_settings_changed();
+            let _ = hw.sync_hardware(&current, false);
         }
     }
 
@@ -557,31 +1347,33 @@ fn main() {
             }
         }
         Some(Commands::On) => {
+            let prev = current.clone();
             current.enabled = true;
-            match apply_settings(&current, false, 0) {
-                Ok(()) => {
-                    let _ = settings::save(&current, &config_path);
-                }
-                Err(e) => {
-                    eprintln!("Error applying settings: {}", e);
-                    process::exit(1);
-                }
+            if let Err(e) =
+                apply_settings_via_daemon_or_direct(Some(&prev), &current, &config_path, true, true)
+            {
+                eprintln!("Error applying settings: {}", e);
+                process::exit(1);
             }
         }
         Some(Commands::Off) => {
+            let prev = current.clone();
             current.enabled = false;
-            match apply_settings(&current, false, 0) {
-                Ok(()) => {
-                    let _ = settings::save(&current, &config_path);
-                }
-                Err(e) => {
-                    eprintln!("Error applying settings: {}", e);
-                    process::exit(1);
-                }
+            if let Err(e) =
+                apply_settings_via_daemon_or_direct(Some(&prev), &current, &config_path, true, true)
+            {
+                eprintln!("Error applying settings: {}", e);
+                process::exit(1);
             }
         }
         Some(Commands::Apply { quiet, wait }) => {
-            if let Err(e) = apply_settings(&current, quiet, wait) {
+            if ipc::is_daemon_active() && ipc::notify_apply_force().is_ok() {
+                if !quiet {
+                    describe(&current);
+                }
+                return;
+            }
+            if let Err(e) = apply_settings_scoped_cli(None, &current, true, quiet, wait) {
                 eprintln!("Error applying settings: {}", e);
                 process::exit(1);
             }
@@ -591,7 +1383,7 @@ fn main() {
                 if cli.backend.is_some() {
                     latest.backend = cli.backend.clone();
                 }
-                if let Err(e) = apply_settings(&latest, quiet, wait) {
+                if let Err(e) = apply_settings_scoped_cli(None, &latest, true, quiet, wait) {
                     if !quiet {
                         eprintln!("Error restoring settings: {}", e);
                     }
@@ -652,6 +1444,7 @@ fn main() {
                     println!("Saved profile '{}'.", name);
                 }
                 ProfileCmd::Load { name } => {
+                    let prev = current.clone();
                     let mut target = match data.profiles.get(&name) {
                         Some(s) => s.clone(),
                         None => {
@@ -662,14 +1455,15 @@ fn main() {
                     if cli.backend.is_some() {
                         target.backend = cli.backend.clone();
                     }
-                    match apply_settings(&target, false, 0) {
-                        Ok(()) => {
-                            let _ = settings::save(&target, &config_path);
-                        }
-                        Err(e) => {
-                            eprintln!("Error applying profile '{}': {}", name, e);
-                            process::exit(1);
-                        }
+                    if let Err(e) = apply_settings_via_daemon_or_direct(
+                        Some(&prev),
+                        &target,
+                        &config_path,
+                        true,
+                        true,
+                    ) {
+                        eprintln!("Error applying profile '{}': {}", name, e);
+                        process::exit(1);
                     }
                 }
                 ProfileCmd::Delete { name } => {
@@ -702,8 +1496,13 @@ fn main() {
             bar_color,
             independent_zones,
             lightbar,
+            logo,
+            kbd_brightness,
+            bar_brightness,
+            zone_balance,
             save_only,
         }) => {
+            let prev = current.clone();
             current.enabled = true;
             current.effect = effect;
 
@@ -742,16 +1541,73 @@ fn main() {
             if let Some(lb) = lightbar {
                 current.lightbar_enabled = lb;
             }
+            if let Some(lg) = logo {
+                current.logo_enabled = lg;
+            }
+            if let Some(kb) = kbd_brightness {
+                if !kb.is_finite() {
+                    eprintln!(
+                        "Invalid kbd-brightness '{}': must be a finite number (0-100).",
+                        kb
+                    );
+                    process::exit(1);
+                }
+                current.kbd_brightness = (kb / 100.0).clamp(0.0, 1.0);
+                current.zone_balance = 0.0;
+            }
+            if let Some(bb) = bar_brightness {
+                if !bb.is_finite() {
+                    eprintln!(
+                        "Invalid bar-brightness '{}': must be a finite number (0-100).",
+                        bb
+                    );
+                    process::exit(1);
+                }
+                current.bar_brightness = (bb / 100.0).clamp(0.0, 1.0);
+                current.zone_balance = 0.0;
+            }
+            if let Some(zb) = zone_balance {
+                if !zb.is_finite() {
+                    eprintln!(
+                        "Invalid zone-balance '{}': must be a finite number (-100..100).",
+                        zb
+                    );
+                    process::exit(1);
+                }
+                current.zone_balance = (zb / 100.0).clamp(-1.0, 1.0);
+            }
             if let Some(s) = speed {
+                if !s.is_finite() {
+                    eprintln!("Invalid speed '{}': must be a finite number (0-100).", s);
+                    process::exit(1);
+                }
                 current.speed = (s / 100.0).clamp(0.0, 1.0);
             }
             if let Some(b) = brightness {
-                current.brightness = (b / 100.0).clamp(0.0, 1.0);
+                if !b.is_finite() {
+                    eprintln!(
+                        "Invalid brightness '{}': must be a finite number (0-100).",
+                        b
+                    );
+                    process::exit(1);
+                }
+                let clamped = (b / 100.0).clamp(0.0, 1.0);
+                current.brightness = clamped;
+                if clamped == 0.0 {
+                    current.enabled = false;
+                }
             }
             if let Some(d) = direction {
                 current.direction = d;
             }
             if let Some(w) = wave_size {
+                if !w.is_finite() {
+                    eprintln!(
+                        "Invalid wave-size '{}': must be a finite number (0-100).",
+                        w
+                    );
+                    process::exit(1);
+                }
                 current.wave_size = (w / 100.0).clamp(0.0, 1.0);
             }
 
@@ -764,76 +1620,113 @@ fn main() {
                 return;
             }
 
-            match apply_settings(&current, false, 0) {
-                Ok(()) => {
-                    let _ = settings::save(&current, &config_path);
-                }
-                Err(e) => {
-                    eprintln!("Error applying settings: {}", e);
-                    eprintln!("Tip: pass --save-only to save settings without an attached device.");
-                    process::exit(1);
-                }
+            if let Err(e) = apply_settings_via_daemon_or_direct(
+                Some(&prev),
+                &current,
+                &config_path,
+                false,
+                true,
+            ) {
+                eprintln!("Error applying settings: {}", e);
+                eprintln!("Tip: pass --save-only to save settings without an attached device.");
+                process::exit(1);
             }
         }
-        Some(Commands::Brightness { value }) => match value {
-            None => {
+        Some(Commands::Brightness {
+            value,
+            kbd,
+            bar,
+            balance,
+            reset_zones,
+            save_only,
+        }) => {
+            if value.is_none()
+                && kbd.is_none()
+                && bar.is_none()
+                && balance.is_none()
+                && !reset_zones
+            {
+                let (kbd_eff, bar_eff) = current.zoned_brightness();
                 println!(
-                    "Current brightness: {}%",
-                    (current.brightness * 100.0).round()
-                );
-            }
-            Some(val_str) => {
-                let v = val_str.trim().to_lowercase();
-                let current_pct = (current.brightness * 100.0).round();
-                let new_pct: f32 = if v == "up" {
-                    current_pct + 10.0
-                } else if v == "down" {
-                    current_pct - 10.0
-                } else if v == "max" {
-                    100.0
-                } else if v == "min" {
-                    5.0
-                } else if v == "toggle" {
-                    if current.enabled && current.brightness > 0.0 {
-                        0.0
+                    "Current brightness: {}% (keyboard: {}%, lightbar/logo: {}%, balance: {:+}%)",
+                    if current.enabled {
+                        (current.brightness * 100.0).round() as i32
                     } else {
-                        100.0
-                    }
-                } else if let Some(stripped) = v.strip_prefix('+') {
-                    let step: f32 = stripped.trim().parse().unwrap_or(10.0);
-                    current_pct + step
-                } else if let Some(stripped) = v.strip_prefix('-') {
-                    let step: f32 = stripped.trim().parse().unwrap_or(10.0);
-                    current_pct - step
-                } else if let Ok(direct) = v.parse::<f32>() {
-                    direct
-                } else {
+                        0
+                    },
+                    (kbd_eff * 100.0).round() as i32,
+                    (bar_eff * 100.0).round() as i32,
+                    (current.zone_balance * 100.0).round() as i32,
+                );
+                return;
+            }
+
+            let prev = current.clone();
+            if let Some(val_str) = value {
+                let (new_enabled, new_bright) =
+                    match parse_brightness_target(current.enabled, current.brightness, &val_str) {
+                        Ok(pair) => pair,
+                        Err(msg) => {
+                            eprintln!("{}", msg);
+                            process::exit(1);
+                        }
+                    };
+                current.enabled = new_enabled;
+                current.brightness = new_bright;
+            }
+
+            if reset_zones {
+                current.kbd_brightness = 1.0;
+                current.bar_brightness = 1.0;
+                current.zone_balance = 0.0;
+            }
+            if let Some(kb) = kbd {
+                if !kb.is_finite() {
+                    eprintln!("Invalid --kbd '{}': must be a finite number (0-100).", kb);
+                    process::exit(1);
+                }
+                current.kbd_brightness = (kb / 100.0).clamp(0.0, 1.0);
+                current.zone_balance = 0.0;
+            }
+            if let Some(bb) = bar {
+                if !bb.is_finite() {
+                    eprintln!("Invalid --bar '{}': must be a finite number (0-100).", bb);
+                    process::exit(1);
+                }
+                current.bar_brightness = (bb / 100.0).clamp(0.0, 1.0);
+                current.zone_balance = 0.0;
+            }
+            if let Some(zb) = balance {
+                if !zb.is_finite() {
                     eprintln!(
-                        "Invalid brightness value '{}'. Use 0-100, +N, -N, up, down, max, min, or toggle.",
-                        val_str
+                        "Invalid --balance '{}': must be a finite number (-100..100).",
+                        zb
                     );
                     process::exit(1);
-                };
-
-                let clamped_pct = new_pct.clamp(0.0, 100.0);
-                if clamped_pct == 0.0 {
-                    current.enabled = false;
-                    current.brightness = 0.0;
-                } else {
-                    current.enabled = true;
-                    current.brightness = clamped_pct / 100.0;
                 }
-
-                match apply_settings(&current, false, 0) {
-                    Ok(()) => {
-                        let _ = settings::save(&current, &config_path);
-                    }
-                    Err(e) => {
-                        eprintln!("Error applying brightness: {}", e);
-                        process::exit(1);
-                    }
-                }
+                current.zone_balance = (zb / 100.0).clamp(-1.0, 1.0);
             }
-        },
+
+            if save_only {
+                if let Err(e) = settings::save(&current, &config_path) {
+                    eprintln!("Error saving brightness: {}", e);
+                    process::exit(1);
+                }
+                describe(&current);
+                return;
+            }
+
+            if let Err(e) = apply_settings_via_daemon_or_direct(
+                Some(&prev),
+                &current,
+                &config_path,
+                false,
+                true,
+            ) {
+                eprintln!("Error applying brightness: {}", e);
+                eprintln!("Tip: pass --save-only to save without an attached device.");
+                process::exit(1);
+            }
+        }
     }
 }

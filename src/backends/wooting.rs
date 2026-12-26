@@ -105,15 +105,29 @@ pub fn match_entry(entry: &HidEntry) -> Option<DiscoveredDevice> {
             direct_frames: true,
             color: true,
             is_lightbar: false,
+            is_logo: false,
         },
         writable: entry.writable,
         meta: String::new(),
     })
 }
 
+pub trait WootingWriter: Send {
+    fn send_feature(&mut self, report: &mut [u8; WOOTING_FEATURE_LEN]) -> io::Result<()>;
+}
+
+impl WootingWriter for File {
+    fn send_feature(&mut self, report: &mut [u8; WOOTING_FEATURE_LEN]) -> io::Result<()> {
+        // SAFETY: `self` holds a valid hidraw fd and `report` matches HIDIOCSFEATURE_8 length.
+        unsafe { hidiocsfeature_8(self.as_raw_fd(), report) }.map_err(io::Error::from)?;
+        Ok(())
+    }
+}
+
 pub struct WootingBackend {
-    file: File,
+    writer: Box<dyn WootingWriter>,
     info: DiscoveredDevice,
+    last_cols: Option<[(u8, u8, u8); 21]>,
 }
 
 impl WootingBackend {
@@ -123,16 +137,19 @@ impl WootingBackend {
             .write(true)
             .custom_flags(libc::O_CLOEXEC)
             .open(&info.path)?;
-        Ok(Self { file, info })
+        Ok(Self::with_writer(info, Box::new(file)))
+    }
+
+    pub fn with_writer(info: DiscoveredDevice, writer: Box<dyn WootingWriter>) -> Self {
+        Self {
+            writer,
+            info,
+            last_cols: None,
+        }
     }
 
     fn send(&mut self, mut report: [u8; WOOTING_FEATURE_LEN]) -> io::Result<()> {
-        // SAFETY: `self.file` holds a valid hidraw fd and `report` matches HIDIOCSFEATURE_8 length.
-        let res = unsafe { hidiocsfeature_8(self.file.as_raw_fd(), &mut report) };
-        if res.is_err() {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        self.writer.send_feature(&mut report)
     }
 }
 
@@ -151,14 +168,25 @@ impl RgbBackend for WootingBackend {
     }
 
     fn apply_frame(&mut self, frame: &RgbFrame) -> io::Result<()> {
+        let cols: [(u8, u8, u8); 21] =
+            std::array::from_fn(|col| frame.sample_normalized(col as f32 / 20.0));
+        if self.last_cols == Some(cols) {
+            return Ok(());
+        }
+
         // Fill 6-row × 21-column Wooting matrix horizontally across the rendered frame
-        for row in 0..6u8 {
-            for col in 0..21u8 {
-                let x = col as f32 / 20.0;
-                let color = frame.sample_normalized(x);
-                self.send(single_color_report(row, col, color))?;
+        for (col, &color) in cols.iter().enumerate() {
+            if let Some(prev) = self.last_cols {
+                if prev[col] == color {
+                    continue;
+                }
+            }
+            for row in 0..6u8 {
+                self.send(single_color_report(row, col as u8, color))?;
             }
         }
-        self.send(refresh_report())
+        self.send(refresh_report())?;
+        self.last_cols = Some(cols);
+        Ok(())
     }
 }

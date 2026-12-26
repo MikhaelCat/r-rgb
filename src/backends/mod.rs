@@ -51,7 +51,7 @@ impl BackendKind {
         match self {
             BackendKind::SteelSeriesKlc => "SteelSeries KLC",
             BackendKind::SteelSeriesAlc => "SteelSeries ALC",
-            BackendKind::Msi3Zone => "MSI 3-Zone",
+            BackendKind::Msi3Zone => "3-Zone Gaming",
             BackendKind::RazerChroma => "Razer Chroma",
             BackendKind::LogitechHidpp => "Logitech HID++",
             BackendKind::Corsair => "Corsair RGB",
@@ -87,7 +87,7 @@ impl fmt::Display for BackendKind {
 pub struct Capabilities {
     /// Individual per-key RGB control
     pub per_key: bool,
-    /// Multi-zone RGB control (zone count, e.g. 3 for MSI 3-zone, 6 for ALC)
+    /// Multi-zone RGB control (zone count, e.g. 3 for 3-zone, 6 for ALC)
     pub zones: usize,
     /// Supports hardware-offloaded MCU animations (0% CPU after upload)
     pub hardware_effects: bool,
@@ -95,8 +95,10 @@ pub struct Capabilities {
     pub direct_frames: bool,
     /// Supports RGB color (false = monochrome white/amber backlight)
     pub color: bool,
-    /// Is a lightbar / chassis logo secondary zone rather than primary keyboard
+    /// Is a chassis lightbar / underglow strip rather than primary keyboard
     pub is_lightbar: bool,
+    /// Is a lid emblem / badge / logo secondary zone
+    pub is_logo: bool,
 }
 
 impl Capabilities {
@@ -117,7 +119,7 @@ impl Capabilities {
         if self.direct_frames {
             tags.push("Live-Stream".to_string());
         }
-        if self.is_lightbar {
+        if self.is_lightbar || self.is_logo {
             tags.push("Lightbar/Logo".to_string());
         }
         tags.join(", ")
@@ -144,16 +146,61 @@ pub trait RgbBackend: Send {
     /// Apply a compiled `Scene` + `Settings` (used for static/MCU-offloaded effects).
     fn apply_scene(&mut self, scene: &Scene, settings: &Settings) -> io::Result<()>;
 
+    /// Apply a compiled `Scene` + `Settings` with explicit `force` bypass of backend caches.
+    fn apply_scene_ex(
+        &mut self,
+        scene: &Scene,
+        settings: &Settings,
+        force: bool,
+    ) -> io::Result<()> {
+        let _ = force;
+        self.apply_scene(scene, settings)
+    }
+
+    /// Zero-allocation fast path for 6-zone ALC secondary streaming.
+    /// Returns `Ok(true)` if handled natively, or `Ok(false)` to fall back to `apply_frame_with_zones`.
+    fn apply_alc_zones(
+        &mut self,
+        zone_colors: [(u8, u8, u8); 6],
+        lightbar_on: bool,
+        logo_on: bool,
+        force: bool,
+    ) -> io::Result<bool> {
+        let _ = (zone_colors, lightbar_on, logo_on, force);
+        Ok(false)
+    }
+
     /// Apply a live rendered RGB frame (used for software streaming, daemon & audio visualizer).
     fn apply_frame(&mut self, frame: &RgbFrame) -> io::Result<()>;
+
+    /// Apply a live frame with independent secondary zone toggles (lightbar vs lid/logo).
+    fn apply_frame_with_zones(
+        &mut self,
+        frame: &RgbFrame,
+        lightbar_on: bool,
+        logo_on: bool,
+    ) -> io::Result<()> {
+        let caps = self.info().capabilities;
+        let disabled = (caps.is_logo && !caps.is_lightbar && !logo_on)
+            || (caps.is_lightbar && !caps.is_logo && !lightbar_on)
+            || (caps.is_lightbar && caps.is_logo && !lightbar_on && !logo_on);
+        if disabled {
+            return self.apply_frame(&RgbFrame::solid((0, 0, 0)));
+        }
+        self.apply_frame(frame)
+    }
 
     /// Returns `true` if this device needs continuous `apply_frame()` calls
     /// to animate non-static effects (false when MCU executes the effect autonomously).
     fn needs_streaming(&self, settings: &Settings) -> bool {
-        if !settings.enabled || settings.effect == "static" {
+        if !settings.enabled || settings.effect == "static" || settings.effect == "reactive" {
             return false;
         }
-        !self.info().capabilities.hardware_effects && self.info().capabilities.direct_frames
+        let caps = self.info().capabilities;
+        if (caps.is_lightbar || caps.is_logo) && settings.independent_zones {
+            return false;
+        }
+        !caps.hardware_effects && caps.direct_frames
     }
 }
 
@@ -221,9 +268,18 @@ pub fn scan_hidraw() -> Vec<HidEntry> {
         if parts.len() != 3 {
             continue;
         }
-        let bus = u16::from_str_radix(parts[0], 16).unwrap_or(0);
-        let vendor_id = u16::from_str_radix(parts[1], 16).unwrap_or(0);
-        let product_id = u16::from_str_radix(parts[2], 16).unwrap_or(0);
+        let bus = match u16::from_str_radix(parts[0], 16) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let vendor_id = match u16::from_str_radix(parts[1], 16) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let product_id = match u16::from_str_radix(parts[2], 16) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
 
         let file_name = match node.file_name() {
             Some(f) => f,
@@ -429,6 +485,61 @@ pub fn open_device(dev: DiscoveredDevice, settings: &Settings) -> io::Result<Box
     }
 }
 
+fn daemon_lock_path() -> PathBuf {
+    std::env::var("XDG_RUNTIME_DIR")
+        .ok()
+        .filter(|d| !d.is_empty())
+        .map(|dir| PathBuf::from(dir).join("rrgb-daemon.lock"))
+        .unwrap_or_else(|| PathBuf::from("/run/lock/rrgb-daemon.lock"))
+}
+
+/// Acquire an advisory lock held for the lifetime of `rrgb daemon` so the GUI
+/// avoids double-streaming frames to devices while the daemon is active.
+pub fn try_acquire_daemon_lock() -> Option<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let path = daemon_lock_path();
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+
+    // SAFETY: `file` is a valid open descriptor for this flock call.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        Some(file)
+    } else {
+        None
+    }
+}
+
+/// Returns `true` if another process (`rrgb daemon`) currently holds the daemon lock.
+pub fn is_daemon_active() -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let path = daemon_lock_path();
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+
+    // SAFETY: `file` is a valid open descriptor for this non-blocking probe.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+        false
+    } else {
+        true
+    }
+}
+
 fn acquire_device_lock() -> Option<File> {
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -463,6 +574,9 @@ fn acquire_device_lock() -> Option<File> {
 /// Manages one or more active RGB controllers across all backends simultaneously.
 pub struct BackendManager {
     backends: Vec<Box<dyn RgbBackend>>,
+    last_kbd_settings: Option<Settings>,
+    scratch_kbd_frame: RgbFrame,
+    scratch_sec_frame: RgbFrame,
 }
 
 impl BackendManager {
@@ -493,30 +607,59 @@ impl BackendManager {
             }));
         }
 
-        Ok(Self { backends })
+        Ok(Self {
+            backends,
+            last_kbd_settings: None,
+            scratch_kbd_frame: RgbFrame::solid((0, 0, 0)),
+            scratch_sec_frame: RgbFrame::solid((0, 0, 0)),
+        })
     }
 
     pub fn from_backends(backends: Vec<Box<dyn RgbBackend>>) -> Self {
-        Self { backends }
+        Self {
+            backends,
+            last_kbd_settings: None,
+            scratch_kbd_frame: RgbFrame::solid((0, 0, 0)),
+            scratch_sec_frame: RgbFrame::solid((0, 0, 0)),
+        }
+    }
+
+    fn record_klc_if_real(info: &DiscoveredDevice, kbd_settings: &Settings) {
+        if info.backend == BackendKind::SteelSeriesKlc && info.path.starts_with("/dev/") {
+            let _ =
+                steelseries_klc::write_klc_runtime_state(&info.path, kbd_settings.kbd_state_hash());
+        }
     }
 
     pub fn apply_scene(&mut self, scene: &Scene, settings: &Settings) -> io::Result<()> {
+        self.apply_scene_ex(scene, settings, false)
+    }
+
+    pub fn apply_scene_ex(
+        &mut self,
+        scene: &Scene,
+        settings: &Settings,
+        force: bool,
+    ) -> io::Result<()> {
         let lock = acquire_device_lock();
         let mut success = false;
         let mut last_err = None;
 
         for b in &mut self.backends {
-            match b.apply_scene(scene, settings) {
-                Ok(()) => success = true,
+            match b.apply_scene_ex(scene, settings, force) {
+                Ok(()) => {
+                    success = true;
+                    Self::record_klc_if_real(b.info(), settings);
+                }
                 Err(e) => last_err = Some(e),
             }
         }
 
         drop(lock);
-        if !success {
-            if let Some(err) = last_err {
-                return Err(err);
-            }
+        if success {
+            self.last_kbd_settings = Some(settings.clone());
+        } else if let Some(err) = last_err {
+            return Err(err);
         }
         Ok(())
     }
@@ -528,25 +671,281 @@ impl BackendManager {
         bar_scene: &Scene,
         bar_settings: &Settings,
     ) -> io::Result<()> {
+        self.apply_scenes_zoned_ex(kb_scene, kb_settings, bar_scene, bar_settings, false)
+    }
+
+    pub fn apply_scenes_zoned_ex(
+        &mut self,
+        kb_scene: &Scene,
+        kb_settings: &Settings,
+        bar_scene: &Scene,
+        bar_settings: &Settings,
+        force: bool,
+    ) -> io::Result<()> {
+        let skip_primary = !force
+            && self
+                .last_kbd_settings
+                .as_ref()
+                .is_some_and(|prev| prev.kbd_effective_eq(kb_settings));
+
         let lock = acquire_device_lock();
+        let mut any_attempted = false;
         let mut success = false;
         let mut last_err = None;
+        let mut primary_applied = false;
 
         for b in &mut self.backends {
-            let is_bar = b.info().capabilities.is_lightbar;
-            let (target_scene, target_settings) = if is_bar {
+            let caps = b.info().capabilities;
+            let is_dual_secondary = caps.is_lightbar && caps.is_logo;
+            let is_secondary = caps.is_lightbar || caps.is_logo;
+            if !is_secondary && skip_primary {
+                continue;
+            }
+            any_attempted = true;
+            let (target_scene, target_settings) = if is_secondary {
                 (bar_scene, bar_settings)
             } else {
                 (kb_scene, kb_settings)
             };
-            match b.apply_scene(target_scene, target_settings) {
-                Ok(()) => success = true,
+
+            let single_zone_off = !is_dual_secondary
+                && ((caps.is_logo && !kb_settings.logo_enabled)
+                    || (caps.is_lightbar && !kb_settings.lightbar_enabled));
+
+            if single_zone_off {
+                let mut off_settings = target_settings.clone();
+                off_settings.enabled = false;
+                let off_scene = Scene::default();
+                match b.apply_scene_ex(&off_scene, &off_settings, force) {
+                    Ok(()) => success = true,
+                    Err(e) => last_err = Some(e),
+                }
+            } else {
+                match b.apply_scene_ex(target_scene, target_settings, force) {
+                    Ok(()) => {
+                        success = true;
+                        if !is_secondary {
+                            primary_applied = true;
+                            Self::record_klc_if_real(b.info(), kb_settings);
+                        }
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+        }
+
+        drop(lock);
+        if primary_applied {
+            self.last_kbd_settings = Some(kb_settings.clone());
+        }
+        if any_attempted && !success {
+            if let Some(err) = last_err {
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    /// Scoped settings application: builds scenes and emits HID writes ONLY for
+    /// zones (`primary` keyboard vs `secondary` lightbar/logo) whose effective state changed.
+    pub fn apply_settings_scoped(
+        &mut self,
+        prev: Option<&Settings>,
+        next: &Settings,
+        force: bool,
+    ) -> io::Result<()> {
+        self.apply_settings_scoped_internal(prev, next, force, false)
+    }
+
+    /// Daemon variant of `apply_settings_scoped`: skips sending `t=0.0` static frames to
+    /// secondary backends that will immediately receive software streaming frames.
+    pub fn apply_settings_scoped_daemon(
+        &mut self,
+        prev: Option<&Settings>,
+        next: &Settings,
+        force: bool,
+    ) -> io::Result<()> {
+        self.apply_settings_scoped_internal(prev, next, force, true)
+    }
+
+    fn apply_settings_scoped_internal(
+        &mut self,
+        prev: Option<&Settings>,
+        next: &Settings,
+        force: bool,
+        defer_streaming_secondary: bool,
+    ) -> io::Result<()> {
+        let skip_primary = !force && prev.is_some_and(|p| p.kbd_effective_eq(next));
+        let skip_secondary = !force && prev.is_some_and(|p| p.secondary_effective_eq(next));
+        if skip_primary && skip_secondary {
+            return Ok(());
+        }
+
+        let zoned = next.has_zoned_override();
+        let (kb_settings, bar_settings) = if zoned {
+            next.split_zoned()
+        } else {
+            (next.clone(), next.clone())
+        };
+
+        let mut kb_scene: Option<Scene> = None;
+        let mut bar_scene: Option<Scene> = None;
+
+        let lock = acquire_device_lock();
+        let mut any_attempted = false;
+        let mut success = false;
+        let mut last_err = None;
+        let mut primary_applied = false;
+
+        for b in &mut self.backends {
+            let caps = b.info().capabilities;
+            let is_dual_secondary = caps.is_lightbar && caps.is_logo;
+            let is_secondary = caps.is_lightbar || caps.is_logo;
+
+            if is_secondary {
+                if skip_secondary {
+                    continue;
+                }
+                if defer_streaming_secondary && b.needs_streaming(next) {
+                    continue;
+                }
+            } else if skip_primary {
+                continue;
+            }
+
+            any_attempted = true;
+            let single_zone_off = is_secondary
+                && !is_dual_secondary
+                && ((caps.is_logo && !next.logo_enabled)
+                    || (caps.is_lightbar && !next.lightbar_enabled));
+
+            if single_zone_off {
+                let mut off_settings = bar_settings.clone();
+                off_settings.enabled = false;
+                let off_scene = Scene::default();
+                match b.apply_scene_ex(&off_scene, &off_settings, force) {
+                    Ok(()) => success = true,
+                    Err(e) => last_err = Some(e),
+                }
+            } else if is_secondary {
+                let scene = if !zoned && !skip_primary {
+                    kb_scene.get_or_insert_with(|| crate::effects::build_scene(&kb_settings))
+                } else {
+                    bar_scene.get_or_insert_with(|| crate::effects::build_scene(&bar_settings))
+                };
+                match b.apply_scene_ex(scene, &bar_settings, force) {
+                    Ok(()) => success = true,
+                    Err(e) => last_err = Some(e),
+                }
+            } else {
+                let scene =
+                    kb_scene.get_or_insert_with(|| crate::effects::build_scene(&kb_settings));
+                match b.apply_scene_ex(scene, &kb_settings, force) {
+                    Ok(()) => {
+                        success = true;
+                        primary_applied = true;
+                        Self::record_klc_if_real(b.info(), next);
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+        }
+
+        drop(lock);
+        if primary_applied {
+            self.last_kbd_settings = Some(next.clone());
+        }
+        if any_attempted && !success {
+            if let Some(err) = last_err {
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    /// Zero-allocation streaming update for 6-zone ALC and secondary streaming backends.
+    pub fn apply_alc_zones_streaming(
+        &mut self,
+        alc_zones: [(u8, u8, u8); 6],
+        settings: &Settings,
+    ) -> io::Result<()> {
+        let (_, sec_mul) = settings.zoned_relative_factors();
+        let scaled = if (sec_mul - 1.0).abs() < 0.002 {
+            alc_zones
+        } else {
+            let f = sec_mul.clamp(0.0, 1.0);
+            std::array::from_fn(|i| {
+                let (r, g, b) = alc_zones[i];
+                (
+                    ((r as f32) * f).round().clamp(0.0, 255.0) as u8,
+                    ((g as f32) * f).round().clamp(0.0, 255.0) as u8,
+                    ((b as f32) * f).round().clamp(0.0, 255.0) as u8,
+                )
+            })
+        };
+
+        let mut fallback_frame: Option<RgbFrame> = None;
+        let lock = acquire_device_lock();
+        let mut any_eligible = false;
+        let mut success = false;
+        let mut last_err = None;
+
+        for b in &mut self.backends {
+            if !b.needs_streaming(settings) {
+                continue;
+            }
+            any_eligible = true;
+            match b.apply_alc_zones(
+                scaled,
+                settings.lightbar_enabled,
+                settings.logo_enabled,
+                false,
+            ) {
+                Ok(true) => success = true,
+                Ok(false) => {
+                    let frame = fallback_frame.get_or_insert_with(|| {
+                        let (mut sr, mut sg, mut sb, mut cnt) = (0u32, 0u32, 0u32, 0u32);
+                        for (zid, &(r, g, b)) in scaled.iter().enumerate() {
+                            let is_logo = crate::protocol::ALC_LOGO_ZONES.contains(&(zid as u8));
+                            let on = if is_logo {
+                                settings.logo_enabled
+                            } else {
+                                settings.lightbar_enabled
+                            };
+                            if on {
+                                sr += r as u32;
+                                sg += g as u32;
+                                sb += b as u32;
+                                cnt += 1;
+                            }
+                        }
+                        let avg = (
+                            sr.checked_div(cnt).unwrap_or(0) as u8,
+                            sg.checked_div(cnt).unwrap_or(0) as u8,
+                            sb.checked_div(cnt).unwrap_or(0) as u8,
+                        );
+                        RgbFrame {
+                            keys: std::collections::HashMap::new(),
+                            zones_3: [scaled[0], scaled[1], scaled[2]],
+                            alc_zones: scaled,
+                            average: avg,
+                        }
+                    });
+                    match b.apply_frame_with_zones(
+                        frame,
+                        settings.lightbar_enabled,
+                        settings.logo_enabled,
+                    ) {
+                        Ok(()) => success = true,
+                        Err(e) => last_err = Some(e),
+                    }
+                }
                 Err(e) => last_err = Some(e),
             }
         }
 
         drop(lock);
-        if !success {
+        if any_eligible && !success {
             if let Some(err) = last_err {
                 return Err(err);
             }
@@ -555,7 +954,7 @@ impl BackendManager {
     }
 
     pub fn apply_frame(&mut self, frame: &RgbFrame) -> io::Result<()> {
-        self.apply_frame_with_lightbar(frame, true)
+        self.apply_frame_with_zones(frame, true, true)
     }
 
     pub fn apply_frame_with_lightbar(
@@ -563,22 +962,95 @@ impl BackendManager {
         frame: &RgbFrame,
         lightbar_enabled: bool,
     ) -> io::Result<()> {
+        self.apply_frame_with_zones(frame, lightbar_enabled, lightbar_enabled)
+    }
+
+    pub fn apply_frame_with_zones(
+        &mut self,
+        frame: &RgbFrame,
+        lightbar_enabled: bool,
+        logo_enabled: bool,
+    ) -> io::Result<()> {
+        let settings = Settings {
+            lightbar_enabled,
+            logo_enabled,
+            ..Default::default()
+        };
+        self.apply_frame_loop(frame, &settings, false)
+    }
+
+    /// Apply a live frame respecting zone toggles and `zone_balance` across all backends.
+    pub fn apply_frame_with_settings(
+        &mut self,
+        frame: &RgbFrame,
+        settings: &Settings,
+    ) -> io::Result<()> {
+        self.apply_frame_loop(frame, settings, false)
+    }
+
+    /// Stream an animated frame ONLY to devices that require software frame streaming
+    /// (leaves autonomous MCU-offloaded keyboards untouched at 0 extra HID traffic).
+    pub fn apply_streaming_frame_with_zones(
+        &mut self,
+        frame: &RgbFrame,
+        settings: &Settings,
+    ) -> io::Result<()> {
+        self.apply_frame_loop(frame, settings, true)
+    }
+
+    fn apply_frame_loop(
+        &mut self,
+        frame: &RgbFrame,
+        settings: &Settings,
+        streaming_only: bool,
+    ) -> io::Result<()> {
         let lock = acquire_device_lock();
+        let (kbd_mul, sec_mul) = settings.zoned_relative_factors();
+        let kbd_frame: &RgbFrame = if (kbd_mul - 1.0).abs() < 0.002 {
+            frame
+        } else {
+            frame.scale_into(kbd_mul, &mut self.scratch_kbd_frame);
+            &self.scratch_kbd_frame
+        };
+        let sec_frame: &RgbFrame = if (sec_mul - 1.0).abs() < 0.002 {
+            frame
+        } else {
+            frame.scale_into(sec_mul, &mut self.scratch_sec_frame);
+            &self.scratch_sec_frame
+        };
+
+        let mut any_eligible = !streaming_only;
         let mut success = false;
         let mut last_err = None;
 
         for b in &mut self.backends {
-            if b.info().capabilities.is_lightbar && !lightbar_enabled {
+            if streaming_only && !b.needs_streaming(settings) {
                 continue;
             }
-            match b.apply_frame(frame) {
-                Ok(()) => success = true,
+            any_eligible = true;
+            let caps = b.info().capabilities;
+            let effective = if caps.is_lightbar || caps.is_logo {
+                sec_frame
+            } else {
+                kbd_frame
+            };
+            match b.apply_frame_with_zones(
+                effective,
+                settings.lightbar_enabled,
+                settings.logo_enabled,
+            ) {
+                Ok(()) => {
+                    success = true;
+                    if !(caps.is_lightbar || caps.is_logo) {
+                        self.last_kbd_settings = None;
+                    }
+                }
                 Err(e) => last_err = Some(e),
             }
         }
 
         drop(lock);
-        if !success {
+        if any_eligible && !success {
             if let Some(err) = last_err {
                 return Err(err);
             }

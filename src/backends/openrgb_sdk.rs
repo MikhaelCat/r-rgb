@@ -164,15 +164,26 @@ fn parse_controller_data(data: &[u8], proto_ver: u32) -> Option<ParsedController
 }
 
 fn connect(host: &str) -> io::Result<TcpStream> {
-    let addr = host
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid OpenRGB host"))?;
-    let stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
-    stream.set_read_timeout(Some(IO_TIMEOUT))?;
-    stream.set_write_timeout(Some(IO_TIMEOUT))?;
-    let _ = stream.set_nodelay(true);
-    Ok(stream)
+    let addrs: Vec<_> = host.to_socket_addrs()?.collect();
+    if addrs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid OpenRGB host",
+        ));
+    }
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+            Ok(stream) => {
+                stream.set_read_timeout(Some(IO_TIMEOUT))?;
+                stream.set_write_timeout(Some(IO_TIMEOUT))?;
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "unreachable")))
 }
 
 fn read_packet(stream: &mut TcpStream) -> io::Result<(u32, u32, Vec<u8>)> {
@@ -278,7 +289,13 @@ pub fn discover(host: &str, include_all: bool) -> Vec<DiscoveredDevice> {
             continue;
         }
 
-        let is_lightbar = parsed.device_type == DEVICE_TYPE_LEDSTRIP;
+        let lower_name = parsed.name.to_lowercase();
+        let is_logo = parsed.device_type == DEVICE_TYPE_LEDSTRIP
+            && (lower_name.contains("logo")
+                || lower_name.contains("dragon")
+                || lower_name.contains("emblem")
+                || lower_name.contains("lid"));
+        let is_lightbar = parsed.device_type == DEVICE_TYPE_LEDSTRIP && !is_logo;
         devices.push(DiscoveredDevice {
             backend: BackendKind::OpenRgbSdk,
             path: PathBuf::from(format!("openrgb://{}/{}", host, idx)),
@@ -292,6 +309,7 @@ pub fn discover(host: &str, include_all: bool) -> Vec<DiscoveredDevice> {
                 direct_frames: true,
                 color: true,
                 is_lightbar,
+                is_logo,
             },
             writable: true,
             meta: format!("{}:{}", idx, parsed.led_count),
@@ -307,6 +325,8 @@ pub struct OpenRgbBackend {
     dev_idx: u32,
     led_count: usize,
     custom_mode_set: bool,
+    colors_buf: Vec<(u8, u8, u8)>,
+    pkt_buf: Vec<u8>,
 }
 
 impl OpenRgbBackend {
@@ -319,17 +339,21 @@ impl OpenRgbBackend {
         let led_count = parts
             .next()
             .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(1);
+            .unwrap_or(1)
+            .max(1);
 
         let mut stream = connect(host)?;
         let _ = handshake(&mut stream)?;
 
+        let payload_len = 4 + 2 + led_count * 4;
         Ok(Self {
             stream,
             info,
             dev_idx,
             led_count,
             custom_mode_set: false,
+            colors_buf: Vec::with_capacity(led_count),
+            pkt_buf: Vec::with_capacity(16 + payload_len),
         })
     }
 
@@ -348,7 +372,14 @@ impl RgbBackend for OpenRgbBackend {
         &self.info
     }
 
-    fn apply_scene(&mut self, scene: &Scene, _settings: &Settings) -> io::Result<()> {
+    fn apply_scene(&mut self, scene: &Scene, settings: &Settings) -> io::Result<()> {
+        let caps = self.info.capabilities;
+        let off = !settings.enabled
+            || (caps.is_logo && !settings.logo_enabled)
+            || (caps.is_lightbar && !caps.is_logo && !settings.lightbar_enabled);
+        if off {
+            return self.apply_frame(&RgbFrame::solid((0, 0, 0)));
+        }
         let frame = Simulator::new(scene.clone()).render_frame(0.0);
         self.apply_frame(&frame)
     }
@@ -356,17 +387,30 @@ impl RgbBackend for OpenRgbBackend {
     fn apply_frame(&mut self, frame: &RgbFrame) -> io::Result<()> {
         self.ensure_custom_mode()?;
         let n = self.led_count.max(1);
-        let mut colors = Vec::with_capacity(n);
+        self.colors_buf.clear();
         for i in 0..n {
             let x = if n == 1 {
                 0.5
             } else {
                 i as f32 / (n - 1) as f32
             };
-            colors.push(frame.sample_normalized(x));
+            self.colors_buf.push(frame.sample_normalized(x));
         }
-        let payload = encode_update_leds(&colors);
-        let pkt = encode_packet(self.dev_idx, PKT_UPDATE_LEDS, &payload);
-        self.stream.write_all(&pkt)
+
+        let data_size = (2 + self.colors_buf.len() * 4) as u32;
+        let payload_len = 4 + data_size;
+        self.pkt_buf.clear();
+        self.pkt_buf.extend_from_slice(OPENRGB_MAGIC);
+        self.pkt_buf.extend_from_slice(&self.dev_idx.to_le_bytes());
+        self.pkt_buf
+            .extend_from_slice(&PKT_UPDATE_LEDS.to_le_bytes());
+        self.pkt_buf.extend_from_slice(&payload_len.to_le_bytes());
+        self.pkt_buf.extend_from_slice(&data_size.to_le_bytes());
+        self.pkt_buf
+            .extend_from_slice(&(self.colors_buf.len() as u16).to_le_bytes());
+        for &(r, g, b) in &self.colors_buf {
+            self.pkt_buf.extend_from_slice(&[r, g, b, 0x00]);
+        }
+        self.stream.write_all(&self.pkt_buf)
     }
 }
