@@ -1,6 +1,6 @@
 # Maintainer: MikhaelCat <mikhaelcat@users.noreply.github.com>
 pkgname=rrgb
-pkgver=2.2.0
+pkgver=2.3.0
 pkgrel=1
 pkgdesc="Universal low-overhead Rust RGB lighting controller for all Linux keyboards"
 arch=('x86_64' 'aarch64')
