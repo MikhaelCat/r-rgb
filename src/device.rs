@@ -10,10 +10,11 @@ use crate::settings::Settings;
 pub use crate::backends::steelseries_klc::{REPORT_GAP, SUPPORTED_PIDS};
 
 /// Known Vendor IDs handled by native HID backends.
-pub const KNOWN_VENDOR_IDS: &[u16] = &[0x1038, 0x1770, 0x1532];
+pub const KNOWN_VENDOR_IDS: &[u16] = &[0x1038, 0x1770, 0x1532, 0x046D, 0x1B1C, 0x03EB, 0x31E3];
 
 #[derive(Debug, Clone)]
 pub struct DeviceInfo {
+    pub device_id: String,
     pub path: PathBuf,
     pub vendor_id: u16,
     pub product_id: u16,
@@ -27,6 +28,7 @@ impl From<DiscoveredDevice> for DeviceInfo {
     fn from(d: DiscoveredDevice) -> Self {
         let capabilities_summary = d.capabilities.summary();
         Self {
+            device_id: d.device_id,
             path: d.path,
             vendor_id: d.vendor_id,
             product_id: d.product_id,

@@ -449,6 +449,17 @@ fn expect_ok(reply: &str) -> io::Result<()> {
     }
 }
 
+pub fn is_daemon_unavailable_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::NotFound
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::UnexpectedEof
+    )
+}
+
 pub fn is_daemon_active() -> bool {
     is_daemon_active_at(&default_socket_path())
 }
@@ -457,29 +468,52 @@ pub fn is_daemon_active_at(path: &Path) -> bool {
     matches!(send_command_at(path, "PING"), Ok((_, ref r)) if r == "PONG")
 }
 
-pub fn notify_apply() -> io::Result<()> {
-    notify_apply_at(&default_socket_path())
+/// Single-roundtrip `APPLY` without a separate `PING` pre-check.
+/// Returns `Err` (`NotFound`/`ConnectionRefused`) when the daemon is not running.
+pub fn try_notify_apply() -> io::Result<()> {
+    try_notify_apply_at(&default_socket_path())
 }
 
-pub fn notify_apply_at(path: &Path) -> io::Result<()> {
+/// Single-roundtrip `APPLY` at `path` without a separate `PING` pre-check.
+pub fn try_notify_apply_at(path: &Path) -> io::Result<()> {
     let (_, reply) = send_command_at(path, "APPLY")?;
     expect_ok(&reply)
 }
 
-pub fn notify_apply_force() -> io::Result<()> {
-    notify_apply_force_at(&default_socket_path())
+pub fn notify_apply() -> io::Result<()> {
+    try_notify_apply()
 }
 
-pub fn notify_apply_force_at(path: &Path) -> io::Result<()> {
+pub fn notify_apply_at(path: &Path) -> io::Result<()> {
+    try_notify_apply_at(path)
+}
+
+/// Single-roundtrip `APPLY_FORCE` without a separate `PING` pre-check.
+pub fn try_notify_apply_force() -> io::Result<()> {
+    try_notify_apply_force_at(&default_socket_path())
+}
+
+/// Single-roundtrip `APPLY_FORCE` at `path` without a separate `PING` pre-check.
+pub fn try_notify_apply_force_at(path: &Path) -> io::Result<()> {
     let (_, reply) = send_command_at(path, "APPLY_FORCE")?;
     expect_ok(&reply)
 }
 
-pub fn notify_apply_transient(settings: &Settings) -> io::Result<()> {
-    notify_apply_transient_at(&default_socket_path(), settings)
+pub fn notify_apply_force() -> io::Result<()> {
+    try_notify_apply_force()
 }
 
-pub fn notify_apply_transient_at(path: &Path, settings: &Settings) -> io::Result<()> {
+pub fn notify_apply_force_at(path: &Path) -> io::Result<()> {
+    try_notify_apply_force_at(path)
+}
+
+/// Single-roundtrip `APPLY_TRANSIENT` without a separate `PING` pre-check.
+pub fn try_notify_apply_transient(settings: &Settings) -> io::Result<()> {
+    try_notify_apply_transient_at(&default_socket_path(), settings)
+}
+
+/// Single-roundtrip `APPLY_TRANSIENT` at `path` without a separate `PING` pre-check.
+pub fn try_notify_apply_transient_at(path: &Path, settings: &Settings) -> io::Result<()> {
     let mut clean = settings.clone();
     clean.sanitize();
     let json = serde_json::to_string(&clean)
@@ -487,6 +521,14 @@ pub fn notify_apply_transient_at(path: &Path, settings: &Settings) -> io::Result
     let line = format!("APPLY_TRANSIENT {}", json);
     let (_, reply) = send_command_at(path, &line)?;
     expect_ok(&reply)
+}
+
+pub fn notify_apply_transient(settings: &Settings) -> io::Result<()> {
+    try_notify_apply_transient(settings)
+}
+
+pub fn notify_apply_transient_at(path: &Path, settings: &Settings) -> io::Result<()> {
+    try_notify_apply_transient_at(path, settings)
 }
 
 pub fn hold_pause() -> io::Result<PauseGuard> {

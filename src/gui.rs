@@ -10,20 +10,20 @@ use gtk4::glib;
 use gtk4::glib::subclass::prelude::*;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
-use gtk4::{gdk, graphene, gsk};
+use gtk4::{gdk, gio, graphene, gsk};
 use libadwaita::prelude::*;
 use libadwaita::{
     ActionRow, Application, ApplicationWindow, HeaderBar, PreferencesGroup, ViewStack, ViewSwitcher,
 };
 
-use crate::audio::{build_audio_frame_into, heat_color, AudioVisualizer, NUM_BANDS};
-use crate::backends::{discover_all, BackendManager};
-use crate::effects::{build_scene, scale_color, EffectInfo, RgbFrame, Simulator, EFFECTS};
+use crate::audio::{build_audio_frame_for_mode_into, AudioVisualizer, AUDIO_MODES, NUM_BANDS};
+use crate::backends::{discover_all, BackendKind, BackendManager, DeviceStatus, DiscoveredDevice};
+use crate::effects::{scale_color, EffectInfo, RgbFrame, Simulator, EFFECTS};
 use crate::ipc::{self, PauseGuard};
 use crate::layout::{self, HEIGHT, WIDTH};
 use crate::settings::{
-    self, default_config_path, default_profiles_path, format_color, load_app_data, save_app_data,
-    AppData, Settings, DIRECTIONS,
+    self, default_config_path, default_profiles_path, format_color, load_app_data, parse_color,
+    save_app_data, AppData, DeviceOverride, Settings, DIRECTIONS,
 };
 
 const SWATCHES: &[(&str, &str)] = &[
@@ -156,8 +156,10 @@ struct I18n {
     live_sync_section: &'static str,
     brightness: &'static str,
     speed: &'static str,
+    wave_size: &'static str,
     direction: &'static str,
     custom_color: &'static str,
+    highlight_color: &'static str,
     lightbar_power: &'static str,
     logo_power: &'static str,
     secondary_zone: &'static str,
@@ -178,10 +180,25 @@ struct I18n {
     all_presets_group: &'static str,
     devices_group: &'static str,
     devices_none: &'static str,
+    device_enabled_tip: &'static str,
+    device_brightness_tip: &'static str,
     refresh: &'static str,
+    daemon_group: &'static str,
+    daemon_row_title: &'static str,
+    daemon_active: &'static str,
+    daemon_inactive: &'static str,
+    rescan: &'static str,
+    engine_group: &'static str,
+    backend_label: &'static str,
+    backend_auto: &'static str,
+    fps_label: &'static str,
+    openrgb_host_label: &'static str,
+    include_all_openrgb_label: &'static str,
+    include_all_openrgb_sub: &'static str,
     profiles_group: &'static str,
     active_profile: &'static str,
     save: &'static str,
+    update: &'static str,
     delete: &'static str,
     cancel: &'static str,
     profile_dialog_title: &'static str,
@@ -209,8 +226,10 @@ fn i18n(lang: Language) -> I18n {
             live_sync_section: "Синхронизация",
             brightness: "Яркость",
             speed: "Скорость",
+            wave_size: "Ширина волны",
             direction: "Направление",
             custom_color: "Свой цвет",
+            highlight_color: "Цвет вспышки",
             lightbar_power: "Полоска (Lightbar)",
             logo_power: "Логотип / Значок",
             secondary_zone: "Свой цвет полоски",
@@ -231,12 +250,27 @@ fn i18n(lang: Language) -> I18n {
             logo_sub: "Включить или полностью отключить значок / логотип",
             search_placeholder: "Поиск эффекта",
             all_presets_group: "Пресеты",
-            devices_group: "Подключённые клавиатуры",
-            devices_none: "Клавиатуры не найдены (проверьте rrgb check)",
+            devices_group: "Подключённые устройства",
+            devices_none: "Устройства не найдены (проверьте rrgb check)",
+            device_enabled_tip: "Включить или отключить управление этим устройством",
+            device_brightness_tip: "Масштаб яркости для выбранного устройства (0–100%)",
             refresh: "Обновить",
+            daemon_group: "Фоновая служба (IPC)",
+            daemon_row_title: "Статус демона",
+            daemon_active: "Активен (IPC подключён)",
+            daemon_inactive: "Не запущен (автономный режим)",
+            rescan: "Пересканировать",
+            engine_group: "Протокол и движок",
+            backend_label: "Протокол / драйвер",
+            backend_auto: "Авто (все протоколы)",
+            fps_label: "Частота анимации (FPS)",
+            openrgb_host_label: "Сервер OpenRGB SDK",
+            include_all_openrgb_label: "Все устройства OpenRGB",
+            include_all_openrgb_sub: "Включать мыши, память, ленты и доп. контроллеры",
             profiles_group: "Профили",
             active_profile: "Активный профиль",
             save: "Сохранить",
+            update: "Обновить",
             delete: "Удалить",
             cancel: "Отмена",
             profile_dialog_title: "Сохранить профиль",
@@ -261,8 +295,10 @@ fn i18n(lang: Language) -> I18n {
             live_sync_section: "Live Sync",
             brightness: "Brightness",
             speed: "Speed",
+            wave_size: "Wave span",
             direction: "Direction",
             custom_color: "Custom color",
+            highlight_color: "Highlight color",
             lightbar_power: "Lightbar strip",
             logo_power: "Logo / Emblem",
             secondary_zone: "Custom bar color",
@@ -283,12 +319,27 @@ fn i18n(lang: Language) -> I18n {
             logo_sub: "Turn the lid emblem / logo lighting on or off",
             search_placeholder: "Search effects",
             all_presets_group: "Presets",
-            devices_group: "Connected keyboards",
-            devices_none: "No keyboards found (run rrgb check)",
+            devices_group: "Connected devices",
+            devices_none: "No devices found (run rrgb check)",
+            device_enabled_tip: "Enable or disable lighting control for this device",
+            device_brightness_tip: "Per-device brightness scale (0-100%)",
             refresh: "Refresh",
+            daemon_group: "Background Daemon (IPC)",
+            daemon_row_title: "Daemon status",
+            daemon_active: "Active (IPC connected)",
+            daemon_inactive: "Inactive (standalone mode)",
+            rescan: "Rescan",
+            engine_group: "Protocol & Engine",
+            backend_label: "Protocol backend",
+            backend_auto: "Auto (all protocols)",
+            fps_label: "Animation FPS",
+            openrgb_host_label: "OpenRGB SDK host",
+            include_all_openrgb_label: "Include all OpenRGB devices",
+            include_all_openrgb_sub: "Include mice, RAM, strips, and secondary controllers",
             profiles_group: "Profiles",
             active_profile: "Active profile",
             save: "Save",
+            update: "Update",
             delete: "Delete",
             cancel: "Cancel",
             profile_dialog_title: "Save profile",
@@ -333,25 +384,67 @@ fn category_label(cat: &str, lang: Language) -> &'static str {
 
 enum WorkerJob {
     ApplySettings {
-        settings: Settings,
+        settings: Box<Settings>,
         save_path: Option<PathBuf>,
         debounce: bool,
         force: bool,
         transient: bool,
     },
     StreamFrame {
-        frame: RgbFrame,
-        settings: Settings,
+        frame: Box<RgbFrame>,
+        settings: Box<Settings>,
     },
     AudioFrame {
         bands: [f32; NUM_BANDS],
         brightness: f32,
-        settings: Settings,
+        settings: Box<Settings>,
     },
 }
 
 // 0 = unknown, 1 = streaming device(s) need animated frames, 2 = all active devices run autonomously
 static STREAM_NEEDED_STATE: AtomicU8 = AtomicU8::new(0);
+static GUI_DEVICE_FILTER: Mutex<Option<String>> = Mutex::new(None);
+static STREAM_FRAME_POOL: Mutex<Option<Box<RgbFrame>>> = Mutex::new(None);
+static LAST_SELF_WRITE: Mutex<Option<(Instant, Settings)>> = Mutex::new(None);
+
+fn record_self_write(settings: &Settings) {
+    if let Ok(mut guard) = LAST_SELF_WRITE.lock() {
+        *guard = Some((Instant::now(), settings.clone()));
+    }
+}
+
+fn is_recent_self_write(reloaded: &Settings) -> bool {
+    if let Ok(guard) = LAST_SELF_WRITE.lock() {
+        if let Some((at, ref saved)) = *guard {
+            return at.elapsed() < Duration::from_millis(900) && saved == reloaded;
+        }
+    }
+    false
+}
+
+fn take_scratch_frame() -> Box<RgbFrame> {
+    if let Ok(mut guard) = STREAM_FRAME_POOL.lock() {
+        if let Some(frame) = guard.take() {
+            return frame;
+        }
+    }
+    Box::new(RgbFrame::solid((0, 0, 0)))
+}
+
+fn return_scratch_frame(frame: Box<RgbFrame>) {
+    if let Ok(mut guard) = STREAM_FRAME_POOL.lock() {
+        if guard.is_none() {
+            *guard = Some(frame);
+        }
+    }
+}
+
+fn current_gui_device_filter() -> Option<String> {
+    GUI_DEVICE_FILTER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
 
 struct HardwareWorkerState {
     job: Option<WorkerJob>,
@@ -423,6 +516,8 @@ fn get_hw_worker() -> &'static HardwareWorker {
                         lock.job.take()
                     };
 
+                    let dev_filter = current_gui_device_filter();
+
                     match job {
                         Some(WorkerJob::ApplySettings {
                             settings: s,
@@ -431,23 +526,34 @@ fn get_hw_worker() -> &'static HardwareWorker {
                             transient,
                             ..
                         }) => {
+                            let s_val = *s;
+                            let topology_changed = prev_applied.as_ref().is_some_and(|p| {
+                                p.disabled_devices != s_val.disabled_devices
+                                    || p.backend != s_val.backend
+                                    || p.openrgb_host != s_val.openrgb_host
+                                    || p.include_all_openrgb != s_val.include_all_openrgb
+                            });
+                            if topology_changed {
+                                cached_manager = None;
+                            }
                             if !transient {
                                 if let Some(path) = save_path {
-                                    let _ = settings::save(&s, &path);
+                                    record_self_write(&s_val);
+                                    let _ = settings::save(&s_val, &path);
                                 }
                             }
 
-                            if ipc::is_daemon_active() {
+                            if dev_filter.is_none() {
                                 let ipc_res = if transient {
-                                    ipc::notify_apply_transient(&s)
-                                } else if force {
-                                    ipc::notify_apply_force()
+                                    ipc::try_notify_apply_transient(&s_val)
+                                } else if force || topology_changed {
+                                    ipc::try_notify_apply_force()
                                 } else {
-                                    ipc::notify_apply()
+                                    ipc::try_notify_apply()
                                 };
                                 if ipc_res.is_ok() {
                                     cached_manager = None;
-                                    prev_applied = Some(s);
+                                    prev_applied = Some(s_val);
                                     STREAM_NEEDED_STATE.store(2, Ordering::Relaxed);
                                     continue;
                                 }
@@ -455,62 +561,96 @@ fn get_hw_worker() -> &'static HardwareWorker {
 
                             let mgr = match &mut cached_manager {
                                 Some(m) => m,
-                                None => match BackendManager::load_all(&s) {
-                                    Ok(m) => {
-                                        cached_manager = Some(m);
-                                        cached_manager.as_mut().unwrap()
+                                None => {
+                                    match BackendManager::load_all_with_device(
+                                        &s_val,
+                                        dev_filter.as_deref(),
+                                    ) {
+                                        Ok(m) => {
+                                            cached_manager = Some(m);
+                                            cached_manager.as_mut().unwrap()
+                                        }
+                                        Err(_) => continue,
                                     }
-                                    Err(_) => continue,
-                                },
+                                }
                             };
 
-                            let res = mgr.apply_settings_scoped(prev_applied.as_ref(), &s, force);
+                            let res = mgr.apply_settings_scoped(
+                                prev_applied.as_ref(),
+                                &s_val,
+                                force || topology_changed,
+                            );
                             if res.is_err() {
                                 cached_manager = None;
                                 prev_applied = None;
                                 STREAM_NEEDED_STATE.store(0, Ordering::Relaxed);
                             } else {
-                                let flag = if mgr.needs_streaming(&s) { 1 } else { 2 };
-                                prev_applied = Some(s);
+                                let flag = if mgr.needs_streaming(&s_val) { 1 } else { 2 };
+                                prev_applied = Some(s_val);
                                 STREAM_NEEDED_STATE.store(flag, Ordering::Relaxed);
                             }
                         }
                         Some(WorkerJob::StreamFrame { frame, settings: s }) => {
-                            if ipc::is_daemon_active() {
+                            let s_val = *s;
+                            if dev_filter.is_none() && ipc::is_daemon_active() {
                                 cached_manager = None;
                                 STREAM_NEEDED_STATE.store(2, Ordering::Relaxed);
+                                return_scratch_frame(frame);
                                 continue;
                             }
                             if cached_manager.is_none() {
-                                cached_manager = BackendManager::load_all(&s).ok();
+                                cached_manager = BackendManager::load_all_with_device(
+                                    &s_val,
+                                    dev_filter.as_deref(),
+                                )
+                                .ok();
                             }
                             if let Some(ref mut mgr) = cached_manager {
-                                if mgr.apply_streaming_frame_with_zones(&frame, &s).is_err() {
+                                if mgr
+                                    .apply_streaming_frame_with_zones(&frame, &s_val)
+                                    .is_err()
+                                {
                                     cached_manager = None;
                                     prev_applied = None;
                                     STREAM_NEEDED_STATE.store(0, Ordering::Relaxed);
                                 } else {
-                                    let flag = if mgr.needs_streaming(&s) { 1 } else { 2 };
+                                    let flag = if mgr.needs_streaming(&s_val) { 1 } else { 2 };
                                     STREAM_NEEDED_STATE.store(flag, Ordering::Relaxed);
                                 }
                             }
+                            return_scratch_frame(frame);
                         }
                         Some(WorkerJob::AudioFrame {
                             bands,
                             brightness,
                             settings: s,
                         }) => {
+                            let s_val = *s;
                             if cached_manager.is_none() {
-                                cached_manager = BackendManager::load_all(&s).ok();
+                                cached_manager = BackendManager::load_all_with_device(
+                                    &s_val,
+                                    dev_filter.as_deref(),
+                                )
+                                .ok();
                             }
                             if let Some(ref mut mgr) = cached_manager {
-                                build_audio_frame_into(
+                                let eff_b = if s_val.enabled && brightness > 0.005 {
+                                    brightness.clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                let col = parse_color(&s_val.color).unwrap_or((0, 255, 0));
+                                let hi = parse_color(&s_val.highlight).unwrap_or((255, 255, 255));
+                                build_audio_frame_for_mode_into(
                                     &bands,
-                                    brightness,
+                                    eff_b,
+                                    &s_val.audio_mode,
+                                    col,
+                                    hi,
                                     &mut reusable_audio_frame,
                                 );
                                 if mgr
-                                    .apply_frame_with_settings(&reusable_audio_frame, &s)
+                                    .apply_frame_with_settings(&reusable_audio_frame, &s_val)
                                     .is_err()
                                 {
                                     cached_manager = None;
@@ -547,13 +687,16 @@ fn schedule_hardware_apply_mode(
     force: bool,
     transient: bool,
 ) {
-    if !ipc::is_daemon_active() {
+    if current_gui_device_filter().is_none() && !ipc::is_daemon_active() {
         STREAM_NEEDED_STATE.store(0, Ordering::Relaxed);
     }
     let worker = get_hw_worker();
     let mut lock = worker.state.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(WorkerJob::StreamFrame { frame, .. }) = lock.job.take() {
+        return_scratch_frame(frame);
+    }
     lock.job = Some(WorkerJob::ApplySettings {
-        settings: settings.clone(),
+        settings: Box::new(settings.clone()),
         save_path: save_path.cloned(),
         debounce,
         force,
@@ -563,19 +706,27 @@ fn schedule_hardware_apply_mode(
     worker.condvar.notify_one();
 }
 
-fn schedule_stream_frame(frame: RgbFrame, settings: &Settings) {
+fn schedule_stream_frame(frame: Box<RgbFrame>, settings: &Settings) {
     let worker = get_hw_worker();
     let mut lock = worker.state.lock().unwrap_or_else(|e| e.into_inner());
     if !matches!(
         lock.job.as_ref(),
         Some(WorkerJob::ApplySettings { .. } | WorkerJob::AudioFrame { .. })
     ) {
+        if let Some(WorkerJob::StreamFrame {
+            frame: old_frame, ..
+        }) = lock.job.take()
+        {
+            return_scratch_frame(old_frame);
+        }
         lock.job = Some(WorkerJob::StreamFrame {
             frame,
-            settings: settings.clone(),
+            settings: Box::new(settings.clone()),
         });
         lock.last_event = Instant::now();
         worker.condvar.notify_one();
+    } else {
+        return_scratch_frame(frame);
     }
 }
 
@@ -583,10 +734,13 @@ fn schedule_audio_frame(bands: [f32; NUM_BANDS], brightness: f32, settings: &Set
     let worker = get_hw_worker();
     let mut lock = worker.state.lock().unwrap_or_else(|e| e.into_inner());
     if !matches!(lock.job.as_ref(), Some(WorkerJob::ApplySettings { .. })) {
+        if let Some(WorkerJob::StreamFrame { frame, .. }) = lock.job.take() {
+            return_scratch_frame(frame);
+        }
         lock.job = Some(WorkerJob::AudioFrame {
             bands,
             brightness,
-            settings: settings.clone(),
+            settings: Box::new(settings.clone()),
         });
         lock.last_event = Instant::now();
         worker.condvar.notify_one();
@@ -704,18 +858,16 @@ fn rgba_to_hex(rgba: &gtk4::gdk::RGBA) -> String {
 
 struct CachedKeyRect {
     code: u8,
+    label: &'static str,
     rounded: gsk::RoundedRect,
     outer_rect: graphene::Rect,
     inner_rect: graphene::Rect,
     legend_rect: graphene::Rect,
-    band_idx: usize,
-    cy_thresh: f32,
 }
 
 struct CachedBarSeg {
     rect: graphene::Rect,
     key_code: u8,
-    audio_band_idx: usize,
 }
 
 struct DeckCache {
@@ -819,17 +971,13 @@ impl DeckCache {
             let ly = (ky + kh * 0.5 - 1.0).round();
             let legend_rect = graphene::Rect::new(lx, ly, lw, 2.0);
 
-            let cx = (k.x + k.w * 0.5) / WIDTH;
-            let cy = (k.y + k.h * 0.5) / HEIGHT;
-            let band_idx = ((cx * NUM_BANDS as f32).floor() as usize).min(NUM_BANDS - 1);
             self.keys.push(CachedKeyRect {
                 code: k.code,
+                label: k.label,
                 rounded,
                 outer_rect,
                 inner_rect,
                 legend_rect,
-                band_idx,
-                cy_thresh: (1.0 - cy) * 0.82,
             });
         }
 
@@ -863,18 +1011,10 @@ impl DeckCache {
         let seg_w = bar_w / segs as f32;
         self.bar_segs.clear();
         for i in 0..segs {
-            let norm_pos = if i < 12 {
-                (11 - i) as f32 / 11.0
-            } else {
-                (i - 12) as f32 / 11.0
-            };
-            let audio_band_idx =
-                ((norm_pos * (NUM_BANDS - 1) as f32).round() as usize).min(NUM_BANDS - 1);
             let sx = bar_x + i as f32 * seg_w;
             self.bar_segs.push(CachedBarSeg {
                 rect: graphene::Rect::new(sx, bar_y, seg_w + 0.6, bar_h),
                 key_code: HORIZ_KEYS[i % HORIZ_KEYS.len()],
-                audio_band_idx,
             });
         }
 
@@ -917,6 +1057,8 @@ mod deck_widget {
     pub struct KeyboardDeckImp {
         pub(super) state: RefCell<Option<Arc<Mutex<State>>>>,
         pub(super) cache: RefCell<DeckCache>,
+        pub(super) hover_label: RefCell<Option<gtk4::Label>>,
+        pub(super) last_hover_text: RefCell<String>,
     }
 
     impl Default for KeyboardDeckImp {
@@ -924,6 +1066,8 @@ mod deck_widget {
             Self {
                 state: RefCell::new(None),
                 cache: RefCell::new(DeckCache::new()),
+                hover_label: RefCell::new(None),
+                last_hover_text: RefCell::new(String::new()),
             }
         }
     }
@@ -971,6 +1115,9 @@ mod deck_widget {
                 logo_enabled,
                 audio_bright,
                 audio_bands,
+                audio_mode,
+                base_col,
+                hi_col,
                 bar_colors,
                 logo_color,
             ) = {
@@ -978,7 +1125,14 @@ mod deck_widget {
                 let elapsed = st.start_time.elapsed().as_secs_f32();
                 let power_on = st.settings.enabled;
                 let (kbd_mul, sec_mul) = st.settings.zoned_relative_factors();
-                let audio_bright = st.settings.brightness.clamp(0.1, 1.0);
+                let audio_bright = if power_on && st.settings.brightness > 0.005 {
+                    st.settings.brightness.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let eff = st.effective_settings();
+                let base_col = parse_color(&eff.color).unwrap_or((0, 255, 0));
+                let hi_col = parse_color(&eff.highlight).unwrap_or((255, 255, 255));
                 let mut bar_colors = [(0u8, 0u8, 0u8); 24];
                 let mut logo_color = (0u8, 0u8, 0u8);
 
@@ -990,10 +1144,16 @@ mod deck_widget {
                     if !st.audio_enabled && sec_mul > 0.005 {
                         if st.settings.lightbar_enabled {
                             if st.settings.independent_zones {
-                                bar_colors.fill(st.bar_simulator.color(0x04, elapsed));
+                                bar_colors.fill(scale_color(
+                                    st.bar_simulator.color(0x04, elapsed),
+                                    sec_mul,
+                                ));
                             } else {
                                 for (i, seg) in cache.bar_segs.iter().enumerate() {
-                                    bar_colors[i] = st.bar_simulator.color(seg.key_code, elapsed);
+                                    bar_colors[i] = scale_color(
+                                        st.bar_simulator.color(seg.key_code, elapsed),
+                                        sec_mul,
+                                    );
                                 }
                             }
                         }
@@ -1003,7 +1163,8 @@ mod deck_widget {
                             } else {
                                 0x2C
                             };
-                            logo_color = st.bar_simulator.color(code, elapsed);
+                            logo_color =
+                                scale_color(st.bar_simulator.color(code, elapsed), sec_mul);
                         }
                     }
                 }
@@ -1017,6 +1178,9 @@ mod deck_widget {
                     st.settings.logo_enabled,
                     audio_bright,
                     st.audio_bands,
+                    st.settings.audio_mode.clone(),
+                    base_col,
+                    hi_col,
                     bar_colors,
                     logo_color,
                 )
@@ -1029,32 +1193,33 @@ mod deck_widget {
                 return;
             }
 
+            if audio_enabled && audio_bright > 0.005 {
+                build_audio_frame_for_mode_into(
+                    &audio_bands,
+                    audio_bright,
+                    &audio_mode,
+                    base_col,
+                    hi_col,
+                    &mut cache.reusable_frame,
+                );
+            }
+
             if let Some(ref tray) = cache.tray_node {
                 snapshot.append_node(tray);
             }
 
-            if kbd_mul > 0.005 || audio_enabled {
+            if kbd_mul > 0.005 && (!audio_enabled || audio_bright > 0.005) {
                 for k in &cache.keys {
-                    let (r, g, b) = if audio_enabled {
-                        let level = audio_bands[k.band_idx];
-                        if level >= k.cy_thresh && level > 0.03 && kbd_mul > 0.005 {
-                            heat_color(level, audio_bright * kbd_mul)
-                        } else {
-                            continue;
-                        }
-                    } else {
-                        let raw = cache
-                            .reusable_frame
-                            .keys
-                            .get(&k.code)
-                            .copied()
-                            .unwrap_or((0, 0, 0));
-                        let c = scale_color(raw, kbd_mul);
-                        if c == (0, 0, 0) {
-                            continue;
-                        }
-                        c
-                    };
+                    let raw = cache
+                        .reusable_frame
+                        .keys
+                        .get(&k.code)
+                        .copied()
+                        .unwrap_or((0, 0, 0));
+                    let (r, g, b) = scale_color(raw, kbd_mul);
+                    if (r, g, b) == (0, 0, 0) {
+                        continue;
+                    }
                     let rf = r as f32 / 255.0;
                     let gf = g as f32 / 255.0;
                     let bf = b as f32 / 255.0;
@@ -1081,11 +1246,12 @@ mod deck_widget {
                 }
             }
 
-            if lightbar_enabled && (sec_mul > 0.005 || audio_enabled) {
+            if lightbar_enabled && sec_mul > 0.005 && (!audio_enabled || audio_bright > 0.005) {
                 snapshot.push_rounded_clip(&cache.bar_rounded);
                 for (i, seg) in cache.bar_segs.iter().enumerate() {
                     let (br, bg, bb) = if audio_enabled {
-                        heat_color(audio_bands[seg.audio_band_idx], audio_bright * sec_mul)
+                        let z = (i * 6) / cache.bar_segs.len().max(1);
+                        scale_color(cache.reusable_frame.alc_zones[z.min(5)], sec_mul)
                     } else {
                         bar_colors[i]
                     };
@@ -1102,9 +1268,9 @@ mod deck_widget {
                 snapshot.pop();
             }
 
-            if logo_enabled && (sec_mul > 0.005 || audio_enabled) {
+            if logo_enabled && sec_mul > 0.005 && (!audio_enabled || audio_bright > 0.005) {
                 let (lr, lg, lb) = if audio_enabled {
-                    heat_color(audio_bands[0], audio_bright * sec_mul)
+                    scale_color(cache.reusable_frame.alc_zones[3], sec_mul)
                 } else {
                     logo_color
                 };
@@ -1125,11 +1291,84 @@ mod deck_widget {
     }
 
     impl KeyboardDeck {
-        pub(super) fn new(state: Arc<Mutex<State>>) -> Self {
+        pub(super) fn new(state: Arc<Mutex<State>>, hover_label: gtk4::Label) -> Self {
             let obj: Self = glib::Object::new();
             obj.set_hexpand(true);
             *obj.imp().state.borrow_mut() = Some(state);
+            *obj.imp().hover_label.borrow_mut() = Some(hover_label);
+
+            let motion = gtk4::EventControllerMotion::new();
+            let deck_m = obj.clone();
+            motion.connect_motion(move |_, x, y| {
+                deck_m.update_hover_at(x, y);
+            });
+            let deck_l = obj.clone();
+            motion.connect_leave(move |_| {
+                deck_l.clear_hover();
+            });
+            obj.add_controller(motion);
             obj
+        }
+
+        fn set_hover_text(&self, text: &str) {
+            let imp = self.imp();
+            if *imp.last_hover_text.borrow() == text {
+                return;
+            }
+            *imp.last_hover_text.borrow_mut() = text.to_string();
+            if let Some(ref lbl) = *imp.hover_label.borrow() {
+                lbl.set_label(text);
+            }
+        }
+
+        fn clear_hover(&self) {
+            self.set_hover_text("");
+        }
+
+        fn update_hover_at(&self, x: f64, y: f64) {
+            let imp = self.imp();
+            let pt = graphene::Point::new(x as f32, y as f32);
+            let hit = {
+                let cache = imp.cache.borrow();
+                cache
+                    .keys
+                    .iter()
+                    .find(|k| k.outer_rect.contains_point(&pt))
+                    .map(|k| {
+                        let raw = cache
+                            .reusable_frame
+                            .keys
+                            .get(&k.code)
+                            .copied()
+                            .unwrap_or((0, 0, 0));
+                        (k.code, k.label, raw)
+                    })
+            };
+            let Some((code, label, raw)) = hit else {
+                self.clear_hover();
+                return;
+            };
+            let (r, g, b) = {
+                let st_opt = imp.state.borrow().as_ref().cloned();
+                if let Some(st_arc) = st_opt {
+                    let st = st_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    let (kbd_mul, _) = st.settings.zoned_relative_factors();
+                    if !st.settings.enabled
+                        || kbd_mul <= 0.005
+                        || (st.audio_enabled && st.settings.brightness <= 0.005)
+                    {
+                        (0, 0, 0)
+                    } else {
+                        scale_color(raw, kbd_mul)
+                    }
+                } else {
+                    raw
+                }
+            };
+            self.set_hover_text(&format!(
+                "{} · 0x{:02X} · #{:02x}{:02x}{:02x}",
+                label, code, r, g, b
+            ));
         }
     }
 }
@@ -1154,6 +1393,8 @@ struct State {
     start_time: Instant,
     search_query: String,
     active_category: String,
+    devices_have_mcu: bool,
+    devices_need_stream: bool,
 }
 
 impl State {
@@ -1248,10 +1489,19 @@ fn install_unix_signal_handler<F: FnMut() -> glib::ControlFlow + 'static>(
 }
 
 pub fn run_gui() -> glib::ExitCode {
-    run_gui_with_backend(None)
+    run_gui_with_options(None, None)
 }
 
 pub fn run_gui_with_backend(backend_override: Option<String>) -> glib::ExitCode {
+    run_gui_with_options(backend_override, None)
+}
+
+pub fn run_gui_with_options(
+    backend_override: Option<String>,
+    device_override: Option<String>,
+) -> glib::ExitCode {
+    *GUI_DEVICE_FILTER.lock().unwrap_or_else(|e| e.into_inner()) = device_override;
+
     // Silence missing AT-SPI accessibility bus criticals and skip unused bridge overhead
     // unless the user explicitly requested accessibility support via GTK_A11Y/NO_AT_BRIDGE.
     if std::env::var_os("GTK_A11Y").is_none() {
@@ -1332,6 +1582,42 @@ pub fn run_gui_with_backend(backend_override: Option<String>) -> glib::ExitCode 
     app.run_with_args(&["rrgb"])
 }
 
+const BACKEND_CHOICES: &[(Option<&str>, Option<BackendKind>)] = &[
+    (None, None),
+    (Some("steelseries"), Some(BackendKind::SteelSeriesKlc)),
+    (Some("steelseries-alc"), Some(BackendKind::SteelSeriesAlc)),
+    (Some("msi-3zone"), Some(BackendKind::Msi3Zone)),
+    (Some("razer"), Some(BackendKind::RazerChroma)),
+    (Some("logitech"), Some(BackendKind::LogitechHidpp)),
+    (Some("corsair"), Some(BackendKind::Corsair)),
+    (Some("wooting"), Some(BackendKind::Wooting)),
+    (Some("qmk-via"), Some(BackendKind::QmkVia)),
+    (Some("sysfs"), Some(BackendKind::SysfsLed)),
+    (Some("openrgb"), Some(BackendKind::OpenRgbSdk)),
+];
+
+fn backend_dropdown_labels(auto_label: &str) -> Vec<String> {
+    BACKEND_CHOICES
+        .iter()
+        .map(|(_, kind)| match kind {
+            Some(k) => k.label().to_string(),
+            None => auto_label.to_string(),
+        })
+        .collect()
+}
+
+fn backend_index_for(id: Option<&str>) -> u32 {
+    let norm = id.map(|s| s.trim().to_ascii_lowercase());
+    BACKEND_CHOICES
+        .iter()
+        .position(|(opt, _)| match (opt, &norm) {
+            (None, None) => true,
+            (Some(a), Some(b)) => *a == b.as_str(),
+            _ => false,
+        })
+        .unwrap_or(0) as u32
+}
+
 fn build_ui(app: &Application, backend_override: Option<String>) {
     let config_path = default_config_path();
     let profiles_path = default_profiles_path();
@@ -1342,13 +1628,11 @@ fn build_ui(app: &Application, backend_override: Option<String>) {
     let app_data = load_app_data(&profiles_path);
     let initial_lang = Language::parse_code(&app_data.language);
 
-    let init_kb_scene = build_scene(&initial_settings);
     let (_, init_bar_settings) = initial_settings.split_zoned();
-    let init_bar_scene = build_scene(&init_bar_settings);
 
     let state = Arc::new(Mutex::new(State {
         settings: initial_settings.clone(),
-        config_path,
+        config_path: config_path.clone(),
         profiles_path,
         app_data,
         thermal_enabled: false,
@@ -1359,11 +1643,13 @@ fn build_ui(app: &Application, backend_override: Option<String>) {
         audio_pause_guard: None,
         audio_bands: [0.0; NUM_BANDS],
         language: initial_lang,
-        simulator: Simulator::new(init_kb_scene),
-        bar_simulator: Simulator::new(init_bar_scene),
+        simulator: Simulator::from_settings(&initial_settings),
+        bar_simulator: Simulator::from_settings(&init_bar_settings),
         start_time: Instant::now(),
         search_query: String::new(),
         active_category: "All".to_string(),
+        devices_have_mcu: true,
+        devices_need_stream: false,
     }));
 
     let t = i18n(initial_lang);
@@ -1431,11 +1717,15 @@ fn build_ui(app: &Application, backend_override: Option<String>) {
     let deck_frame = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     deck_frame.add_css_class("rrgb-deck");
 
-    let drawing_area = KeyboardDeck::new(state.clone());
+    let hover_readout_label = gtk4::Label::new(None);
+    hover_readout_label.add_css_class("rrgb-mono-value");
+    hover_readout_label.set_halign(gtk4::Align::End);
+
+    let drawing_area = KeyboardDeck::new(state.clone(), hover_readout_label.clone());
 
     deck_frame.append(&drawing_area);
 
-    // Deck status strip (effect name + engine state pill)
+    // Deck status strip (effect name + hover key/hex readout + engine state pill)
     let deck_footer = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     deck_footer.set_margin_start(6);
     deck_footer.set_margin_end(6);
@@ -1450,6 +1740,7 @@ fn build_ui(app: &Application, backend_override: Option<String>) {
     engine_state_pill.add_css_class("rrgb-status-pill");
 
     deck_footer.append(&active_effect_label);
+    deck_footer.append(&hover_readout_label);
     deck_footer.append(&engine_state_pill);
     deck_frame.append(&deck_footer);
     control_page.append(&deck_frame);
@@ -1520,6 +1811,33 @@ fn build_ui(app: &Application, backend_override: Option<String>) {
     custom_color_row.append(&color_entry);
     custom_color_row.append(&color_btn);
     color_card.append(&custom_color_row);
+
+    let highlight_color_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let highlight_color_label = gtk4::Label::new(Some(t.highlight_color));
+    highlight_color_label.set_halign(gtk4::Align::Start);
+    highlight_color_label.set_hexpand(true);
+    let highlight_dialog = gtk4::ColorDialog::builder()
+        .title(t.highlight_color)
+        .with_alpha(false)
+        .build();
+    let highlight_btn = gtk4::ColorDialogButton::builder()
+        .dialog(&highlight_dialog)
+        .rgba(&parse_rgba(&initial_settings.highlight))
+        .valign(gtk4::Align::Center)
+        .build();
+    let highlight_entry = gtk4::Entry::builder()
+        .text(&initial_settings.highlight)
+        .placeholder_text("#ffffff")
+        .width_chars(8)
+        .max_width_chars(10)
+        .valign(gtk4::Align::Center)
+        .tooltip_text("#rrggbb / white / cyan")
+        .build();
+    highlight_entry.add_css_class("rrgb-mono-value");
+    highlight_color_row.append(&highlight_color_label);
+    highlight_color_row.append(&highlight_entry);
+    highlight_color_row.append(&highlight_btn);
+    color_card.append(&highlight_color_row);
 
     let lightbar_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let lightbar_label = gtk4::Label::new(Some(t.lightbar_power));
@@ -1664,6 +1982,22 @@ fn build_ui(app: &Application, backend_override: Option<String>) {
     speed_scale.set_draw_value(false);
     speed_scale.set_value(initial_settings.speed as f64 * 100.0);
 
+    let wave_size_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let wave_size_label = gtk4::Label::new(Some(t.wave_size));
+    wave_size_label.set_halign(gtk4::Align::Start);
+    wave_size_label.set_hexpand(true);
+    let wave_size_val = gtk4::Label::new(Some(&format!(
+        "{}%",
+        (initial_settings.wave_size * 100.0).round() as i32
+    )));
+    wave_size_val.add_css_class("rrgb-mono-value");
+    wave_size_hdr.append(&wave_size_label);
+    wave_size_hdr.append(&wave_size_val);
+
+    let wave_size_scale = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, 0.0, 100.0, 1.0);
+    wave_size_scale.set_draw_value(false);
+    wave_size_scale.set_value(initial_settings.wave_size as f64 * 100.0);
+
     let dir_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let dir_label = gtk4::Label::new(Some(t.direction));
     dir_label.set_halign(gtk4::Align::Start);
@@ -1686,6 +2020,8 @@ fn build_ui(app: &Application, backend_override: Option<String>) {
     dynamics_card.append(&bar_bright_scale);
     dynamics_card.append(&speed_hdr);
     dynamics_card.append(&speed_scale);
+    dynamics_card.append(&wave_size_hdr);
+    dynamics_card.append(&wave_size_scale);
     dynamics_card.append(&dir_row);
 
     grid.attach(&color_card, 0, 0, 1, 1);
@@ -1693,7 +2029,7 @@ fn build_ui(app: &Application, backend_override: Option<String>) {
     control_page.append(&grid);
 
     // Compact Live Sync strip
-    let sync_card = gtk4::Box::new(gtk4::Orientation::Horizontal, 20);
+    let sync_card = gtk4::Box::new(gtk4::Orientation::Horizontal, 16);
     sync_card.add_css_class("rrgb-card");
 
     let sync_title = gtk4::Label::new(Some(t.live_sync_section));
@@ -1701,11 +2037,19 @@ fn build_ui(app: &Application, backend_override: Option<String>) {
 
     let audio_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let audio_label = gtk4::Label::new(Some(t.audio_mode));
+    let audio_mode_dropdown = gtk4::DropDown::from_strings(AUDIO_MODES);
+    if let Some(pos) = AUDIO_MODES
+        .iter()
+        .position(|&m| m == initial_settings.audio_mode)
+    {
+        audio_mode_dropdown.set_selected(pos as u32);
+    }
     let audio_switch = gtk4::Switch::builder()
         .active(false)
         .valign(gtk4::Align::Center)
         .build();
     audio_box.append(&audio_label);
+    audio_box.append(&audio_mode_dropdown);
     audio_box.append(&audio_switch);
 
     let thermal_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
@@ -1795,6 +2139,63 @@ fn build_ui(app: &Application, backend_override: Option<String>) {
     devices_group.set_header_suffix(Some(&refresh_btn));
     system_page.append(&devices_group);
 
+    let daemon_group = PreferencesGroup::builder().title(t.daemon_group).build();
+    let daemon_row = ActionRow::builder()
+        .title(t.daemon_row_title)
+        .subtitle(if ipc::is_daemon_active() {
+            t.daemon_active
+        } else {
+            t.daemon_inactive
+        })
+        .use_markup(false)
+        .build();
+    let rescan_btn = gtk4::Button::with_label(t.rescan);
+    rescan_btn.set_valign(gtk4::Align::Center);
+    daemon_row.add_suffix(&rescan_btn);
+    daemon_group.add(&daemon_row);
+    system_page.append(&daemon_group);
+
+    let engine_group = PreferencesGroup::builder().title(t.engine_group).build();
+    let backend_row = ActionRow::builder().title(t.backend_label).build();
+    let backend_labels = backend_dropdown_labels(t.backend_auto);
+    let backend_refs: Vec<&str> = backend_labels.iter().map(|s| s.as_str()).collect();
+    let backend_dropdown = gtk4::DropDown::from_strings(&backend_refs);
+    backend_dropdown.set_valign(gtk4::Align::Center);
+    backend_dropdown.set_selected(backend_index_for(initial_settings.backend.as_deref()));
+    backend_row.add_suffix(&backend_dropdown);
+    engine_group.add(&backend_row);
+
+    let fps_row = ActionRow::builder().title(t.fps_label).build();
+    let fps_spin = gtk4::SpinButton::with_range(1.0, 60.0, 1.0);
+    fps_spin.set_value(f64::from(initial_settings.fps.clamp(1, 60)));
+    fps_spin.set_valign(gtk4::Align::Center);
+    fps_row.add_suffix(&fps_spin);
+    engine_group.add(&fps_row);
+
+    let openrgb_row = ActionRow::builder().title(t.openrgb_host_label).build();
+    let openrgb_entry = gtk4::Entry::builder()
+        .text(&initial_settings.openrgb_host)
+        .placeholder_text("127.0.0.1:6742")
+        .width_chars(18)
+        .valign(gtk4::Align::Center)
+        .build();
+    openrgb_entry.add_css_class("rrgb-mono-value");
+    openrgb_row.add_suffix(&openrgb_entry);
+    engine_group.add(&openrgb_row);
+
+    let include_openrgb_row = ActionRow::builder()
+        .title(t.include_all_openrgb_label)
+        .subtitle(t.include_all_openrgb_sub)
+        .build();
+    let include_openrgb_switch = gtk4::Switch::builder()
+        .active(initial_settings.include_all_openrgb)
+        .valign(gtk4::Align::Center)
+        .build();
+    include_openrgb_row.add_suffix(&include_openrgb_switch);
+    include_openrgb_row.set_activatable_widget(Some(&include_openrgb_switch));
+    engine_group.add(&include_openrgb_row);
+    system_page.append(&engine_group);
+
     let zones_group = PreferencesGroup::builder().title(t.zones_group).build();
     let sys_lb_row = ActionRow::builder()
         .title(t.lightbar_power)
@@ -1828,10 +2229,14 @@ fn build_ui(app: &Application, backend_override: Option<String>) {
     profile_dropdown.set_valign(gtk4::Align::Center);
     let save_prof_btn = gtk4::Button::with_label(t.save);
     save_prof_btn.set_valign(gtk4::Align::Center);
+    let update_prof_btn = gtk4::Button::with_label(t.update);
+    update_prof_btn.set_valign(gtk4::Align::Center);
+    update_prof_btn.set_sensitive(false);
     let del_prof_btn = gtk4::Button::with_label(t.delete);
     del_prof_btn.set_valign(gtk4::Align::Center);
     profile_controls.append(&profile_dropdown);
     profile_controls.append(&save_prof_btn);
+    profile_controls.append(&update_prof_btn);
     profile_controls.append(&del_prof_btn);
     profile_row.add_suffix(&profile_controls);
     profiles_group.add(&profile_row);
@@ -1867,8 +2272,11 @@ fn build_ui(app: &Application, backend_override: Option<String>) {
         let power_btn = power_btn.clone();
         let dir_dropdown = dir_dropdown.clone();
         let speed_scale = speed_scale.clone();
+        let wave_size_scale = wave_size_scale.clone();
         let color_btn = color_btn.clone();
         let color_entry = color_entry.clone();
+        let highlight_btn = highlight_btn.clone();
+        let highlight_entry = highlight_entry.clone();
         let swatch_box = swatch_box.clone();
         Rc::new(move || {
             let (eff_id, enabled, audio, lang) = {
@@ -1902,12 +2310,16 @@ fn build_ui(app: &Application, backend_override: Option<String>) {
             }));
 
             let uses_dir = eff.map(|e| e.uses_direction).unwrap_or(false);
+            let uses_wave = eff.map(|e| e.uses_wave_size()).unwrap_or(false);
             let uses_spd = eff.map(|e| e.uses_speed).unwrap_or(true);
             dir_dropdown.set_sensitive(enabled && uses_dir && !audio);
+            wave_size_scale.set_sensitive(enabled && uses_wave && !audio);
             speed_scale.set_sensitive(enabled && uses_spd && !audio);
             // Always allow choosing a custom color when lit (switches non-color presets to static).
             color_btn.set_sensitive(enabled && !audio);
             color_entry.set_sensitive(enabled && !audio);
+            highlight_btn.set_sensitive(enabled);
+            highlight_entry.set_sensitive(enabled);
             swatch_box.set_sensitive(enabled && !audio);
         })
     };
@@ -1921,7 +2333,7 @@ fn build_ui(app: &Application, backend_override: Option<String>) {
         let stack = stack.clone();
         Rc::new(move || {
             drawing_area.queue_draw();
-            let daemon_active = ipc::is_daemon_active();
+            let daemon_active = current_gui_device_filter().is_none() && ipc::is_daemon_active();
             let (needed, stream_wanted, preview_fps) = {
                 let st = state.lock().unwrap_or_else(|e| e.into_inner());
                 let primary_streaming = STREAM_NEEDED_STATE.load(Ordering::Relaxed) == 1;
@@ -1971,17 +2383,18 @@ fn build_ui(app: &Application, backend_override: Option<String>) {
             }
 
             // Stream synchronized frames to non-MCU secondary/software controllers
-            // (e.g. ALC lightbar/logo, sysfs, OpenRGB) at ~24 FPS only when daemon is inactive.
-            // Self-terminates immediately (0% CPU) if daemon is running or only MCU hardware is present.
+            // using double-buffered scratch RgbFrames (zero HashMap alloc per frame).
             if stream_wanted && stream_source.borrow().is_none() {
                 let st_s = state.clone();
                 let slot = stream_source.clone();
                 let tick_count = Cell::new(0u32);
-                let id = glib::timeout_add_local(Duration::from_millis(42), move || {
+                let id = glib::timeout_add_local(Duration::from_millis(interval_ms), move || {
                     let t = tick_count.get().wrapping_add(1);
                     tick_count.set(t);
                     if STREAM_NEEDED_STATE.load(Ordering::Relaxed) == 2
-                        || (t.is_multiple_of(48) && ipc::is_daemon_active())
+                        || (t.is_multiple_of(48)
+                            && current_gui_device_filter().is_none()
+                            && ipc::is_daemon_active())
                     {
                         *slot.borrow_mut() = None;
                         return glib::ControlFlow::Break;
@@ -2000,7 +2413,9 @@ fn build_ui(app: &Application, backend_override: Option<String>) {
                             && !st.thermal_enabled;
                         if want {
                             let elapsed = st.start_time.elapsed().as_secs_f32();
-                            Some((st.simulator.render_frame(elapsed), st.effective_settings()))
+                            let mut frame = take_scratch_frame();
+                            st.simulator.render_frame_into(elapsed, &mut frame);
+                            Some((frame, st.effective_settings()))
                         } else {
                             None
                         }
@@ -2033,11 +2448,9 @@ fn build_ui(app: &Application, backend_override: Option<String>) {
             {
                 let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                 let eff = st.effective_settings();
-                let kb_scene = build_scene(&eff);
                 let (_, bar_s) = eff.split_zoned();
-                let bar_scene = build_scene(&bar_s);
-                st.simulator = Simulator::new(kb_scene);
-                st.bar_simulator = Simulator::new(bar_scene);
+                st.simulator = Simulator::from_settings(&eff);
+                st.bar_simulator = Simulator::from_settings(&bar_s);
             }
             // SAFETY: return freed scene-compilation heap arenas to the OS.
             unsafe {
@@ -2061,77 +2474,6 @@ fn build_ui(app: &Application, backend_override: Option<String>) {
         })
     };
 
-    // Asynchronous device scan (never blocks GTK main thread on slow TCP/HID probes)
-    let device_rows: Rc<RefCell<Vec<ActionRow>>> = Rc::new(RefCell::new(Vec::new()));
-    let refresh_devices = {
-        let state = state.clone();
-        let devices_group = devices_group.clone();
-        let device_rows = device_rows.clone();
-        let device_badge = device_badge.clone();
-        let scan_gen = Rc::new(Cell::new(0u64));
-        Rc::new(move || {
-            let my_gen = scan_gen.get().wrapping_add(1);
-            scan_gen.set(my_gen);
-            let (s_copy, lang) = {
-                let st = state.lock().unwrap_or_else(|e| e.into_inner());
-                (st.settings.clone(), st.language)
-            };
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::Builder::new()
-                .name("rrgb-scan".to_string())
-                .spawn(move || {
-                    let _ = tx.send(discover_all(&s_copy));
-                })
-                .ok();
-            let grp = devices_group.clone();
-            let rows = device_rows.clone();
-            let badge = device_badge.clone();
-            let gen_ref = scan_gen.clone();
-            glib::timeout_add_local(Duration::from_millis(35), move || match rx.try_recv() {
-                Ok(devs) => {
-                    if gen_ref.get() != my_gen {
-                        return glib::ControlFlow::Break;
-                    }
-                    for r in rows.borrow().iter() {
-                        grp.remove(r);
-                    }
-                    rows.borrow_mut().clear();
-                    let tr = i18n(lang);
-                    if devs.is_empty() {
-                        badge.set_label(tr.no_devices_short);
-                        let row = ActionRow::builder()
-                            .title(tr.devices_none)
-                            .use_markup(false)
-                            .build();
-                        grp.add(&row);
-                        rows.borrow_mut().push(row);
-                    } else {
-                        badge.set_label(&format!("{} {}", devs.len(), tr.connected_suffix));
-                        for d in devs {
-                            let perm = if d.writable { "rw" } else { "locked" };
-                            let row = ActionRow::builder()
-                                .title(d.name)
-                                .subtitle(format!(
-                                    "{} · {} · {}",
-                                    d.capabilities.summary(),
-                                    perm,
-                                    d.path.display()
-                                ))
-                                .use_markup(false)
-                                .build();
-                            grp.add(&row);
-                            rows.borrow_mut().push(row);
-                        }
-                    }
-                    glib::ControlFlow::Break
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
-            });
-        })
-    };
-    (refresh_devices)();
-
     // Effects list builder (lazy-populated on first Effects tab visit; supports search + category + star!)
     let effects_populated = Rc::new(Cell::new(false));
     let effect_rows: Rc<RefCell<Vec<ActionRow>>> = Rc::new(RefCell::new(Vec::new()));
@@ -2152,7 +2494,7 @@ fn build_ui(app: &Application, backend_override: Option<String>) {
             }
             effect_rows.borrow_mut().clear();
 
-            let (query, cat, active_eff, favs, lang) = {
+            let (query, cat, active_eff, favs, lang, has_mcu, needs_stream) = {
                 let st = state.lock().unwrap_or_else(|e| e.into_inner());
                 (
                     st.search_query.trim().to_lowercase(),
@@ -2160,6 +2502,8 @@ fn build_ui(app: &Application, backend_override: Option<String>) {
                     st.settings.effect.clone(),
                     st.app_data.favorites.clone(),
                     st.language,
+                    st.devices_have_mcu,
+                    st.devices_need_stream,
                 )
             };
 
@@ -2199,6 +2543,21 @@ fn build_ui(app: &Application, backend_override: Option<String>) {
                     check.set_active(true);
                 }
 
+                let badge_text = if eff.id == "reactive" {
+                    "Reactive"
+                } else if eff.id == "static" || (has_mcu && !needs_stream) {
+                    "MCU"
+                } else if needs_stream && !has_mcu {
+                    "Stream"
+                } else if needs_stream {
+                    "MCU / Stream"
+                } else {
+                    "MCU"
+                };
+                let mode_badge = gtk4::Label::new(Some(badge_text));
+                mode_badge.add_css_class("rrgb-status-pill");
+                mode_badge.set_valign(gtk4::Align::Center);
+
                 let is_fav = favs.contains(&eff.id.to_string());
                 let star_btn = gtk4::Button::builder()
                     .icon_name(if is_fav {
@@ -2217,6 +2576,7 @@ fn build_ui(app: &Application, backend_override: Option<String>) {
                     .use_markup(false)
                     .build();
                 row.add_prefix(&check);
+                row.add_suffix(&mode_badge);
                 row.add_suffix(&star_btn);
 
                 let eff_id = eff.id.to_string();
@@ -2276,9 +2636,249 @@ fn build_ui(app: &Application, backend_override: Option<String>) {
         *self_ref.borrow_mut() = Some(builder);
     }
 
+    // Asynchronous device scan + per-device controls + daemon IPC status
+    let device_rows: Rc<RefCell<Vec<ActionRow>>> = Rc::new(RefCell::new(Vec::new()));
+    let refresh_devices = {
+        let state = state.clone();
+        let devices_group = devices_group.clone();
+        let device_rows = device_rows.clone();
+        let device_badge = device_badge.clone();
+        let daemon_row = daemon_row.clone();
+        let rebuild_sim = rebuild_simulators.clone();
+        let rebuild_effs = rebuild_effects_list.clone();
+        let eff_pop = effects_populated.clone();
+        let sup = suppress_controls.clone();
+        let scan_gen = Rc::new(Cell::new(0u64));
+        Rc::new(move || {
+            let my_gen = scan_gen.get().wrapping_add(1);
+            scan_gen.set(my_gen);
+            let (s_copy, lang) = {
+                let st = state.lock().unwrap_or_else(|e| e.into_inner());
+                (st.settings.clone(), st.language)
+            };
+            let dev_filter = current_gui_device_filter();
+            let (tx, rx) = std::sync::mpsc::channel::<(
+                Vec<DiscoveredDevice>,
+                Vec<DeviceStatus>,
+                Option<String>,
+                bool,
+            )>();
+            std::thread::Builder::new()
+                .name("rrgb-scan".to_string())
+                .spawn(move || {
+                    let devs = discover_all(&s_copy);
+                    let daemon_ok = ipc::is_daemon_active();
+                    let (statuses, open_err) = if devs.is_empty() {
+                        (Vec::new(), None)
+                    } else {
+                        match BackendManager::load_all_with_device(&s_copy, dev_filter.as_deref()) {
+                            Ok(mgr) => (mgr.last_statuses().to_vec(), None),
+                            Err(e) => (Vec::new(), Some(e.to_string())),
+                        }
+                    };
+                    let _ = tx.send((devs, statuses, open_err, daemon_ok));
+                })
+                .ok();
+            let grp = devices_group.clone();
+            let rows = device_rows.clone();
+            let badge = device_badge.clone();
+            let d_row = daemon_row.clone();
+            let st_cb = state.clone();
+            let rsim_cb = rebuild_sim.clone();
+            let reffs_cb = rebuild_effs.clone();
+            let eff_pop_cb = eff_pop.clone();
+            let sup_cb = sup.clone();
+            let gen_ref = scan_gen.clone();
+            glib::timeout_add_local(Duration::from_millis(35), move || match rx.try_recv() {
+                Ok((devs, statuses, open_err, daemon_ok)) => {
+                    if gen_ref.get() != my_gen {
+                        return glib::ControlFlow::Break;
+                    }
+                    let tr = i18n(lang);
+                    d_row.set_subtitle(if daemon_ok {
+                        tr.daemon_active
+                    } else {
+                        tr.daemon_inactive
+                    });
+
+                    let has_mcu = devs.iter().any(|d| d.capabilities.hardware_effects);
+                    let need_stream = devs
+                        .iter()
+                        .any(|d| !d.capabilities.hardware_effects && d.capabilities.direct_frames);
+                    {
+                        let mut st = st_cb.lock().unwrap_or_else(|e| e.into_inner());
+                        st.devices_have_mcu = has_mcu || devs.is_empty();
+                        st.devices_need_stream = need_stream;
+                    }
+                    if eff_pop_cb.get() {
+                        if let Some(ref f) = *reffs_cb.borrow() {
+                            f();
+                        }
+                    }
+
+                    for r in rows.borrow().iter() {
+                        grp.remove(r);
+                    }
+                    rows.borrow_mut().clear();
+
+                    if devs.is_empty() {
+                        badge.set_label(tr.no_devices_short);
+                        let row = ActionRow::builder()
+                            .title(tr.devices_none)
+                            .use_markup(false)
+                            .build();
+                        grp.add(&row);
+                        rows.borrow_mut().push(row);
+                    } else {
+                        badge.set_label(&format!("{} {}", devs.len(), tr.connected_suffix));
+                        let st_snapshot = st_cb
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .settings
+                            .clone();
+
+                        for d in devs {
+                            let perm = if d.writable { "rw" } else { "locked" };
+                            let status_err = statuses
+                                .iter()
+                                .find(|s| s.device_id == d.device_id && s.backend == d.backend)
+                                .and_then(|s| s.error.as_deref())
+                                .filter(|err| *err != "Disabled in settings");
+                            let mut sub = format!(
+                                "{} · {} · {} · {}",
+                                d.backend.label(),
+                                d.capabilities.summary(),
+                                perm,
+                                d.path.display()
+                            );
+                            if let Some(err) = status_err {
+                                sub.push_str(&format!(" · Error: {}", err));
+                            } else if let Some(ref err) = open_err {
+                                if !st_snapshot.is_device_enabled(&d.device_id) {
+                                    // disabled by user
+                                } else {
+                                    sub.push_str(&format!(" · {}", err));
+                                }
+                            }
+
+                            let dev_enabled = st_snapshot.is_device_enabled(&d.device_id);
+                            let dev_scale_pct = (st_snapshot.device_brightness_scale(&d.device_id)
+                                * 100.0)
+                                .round() as i32;
+
+                            let dev_scale = gtk4::Scale::with_range(
+                                gtk4::Orientation::Horizontal,
+                                0.0,
+                                100.0,
+                                1.0,
+                            );
+                            dev_scale.set_draw_value(false);
+                            dev_scale.set_size_request(96, -1);
+                            dev_scale.set_valign(gtk4::Align::Center);
+                            dev_scale.set_value(f64::from(dev_scale_pct));
+                            dev_scale.set_sensitive(dev_enabled);
+                            dev_scale.set_tooltip_text(Some(tr.device_brightness_tip));
+
+                            let dev_pct_lbl =
+                                gtk4::Label::new(Some(&format!("{}%", dev_scale_pct)));
+                            dev_pct_lbl.add_css_class("rrgb-mono-value");
+                            dev_pct_lbl.set_valign(gtk4::Align::Center);
+
+                            let dev_sw = gtk4::Switch::builder()
+                                .active(dev_enabled)
+                                .valign(gtk4::Align::Center)
+                                .tooltip_text(tr.device_enabled_tip)
+                                .build();
+
+                            let suffix_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+                            suffix_box.set_valign(gtk4::Align::Center);
+                            suffix_box.append(&dev_scale);
+                            suffix_box.append(&dev_pct_lbl);
+                            suffix_box.append(&dev_sw);
+
+                            let row = ActionRow::builder()
+                                .title(d.name)
+                                .subtitle(sub)
+                                .use_markup(false)
+                                .build();
+                            row.add_suffix(&suffix_box);
+
+                            let dev_id_sw = d.device_id.clone();
+                            let st_sw = st_cb.clone();
+                            let rsim_sw = rsim_cb.clone();
+                            let sup_sw = sup_cb.clone();
+                            let dev_scale_ref = dev_scale.clone();
+                            dev_sw.connect_notify_local(Some("active"), move |sw, _| {
+                                let active = sw.is_active();
+                                dev_scale_ref.set_sensitive(active);
+                                if sup_sw.get() {
+                                    return;
+                                }
+                                let (s_copy, cfg) = {
+                                    let mut st = st_sw.lock().unwrap_or_else(|e| e.into_inner());
+                                    st.settings.set_device_enabled(&dev_id_sw, active);
+                                    (st.settings.clone(), st.config_path.clone())
+                                };
+                                schedule_hardware_apply_mode(
+                                    &s_copy,
+                                    Some(&cfg),
+                                    false,
+                                    true,
+                                    false,
+                                );
+                                rsim_sw();
+                            });
+
+                            let dev_id_sc = d.device_id.clone();
+                            let st_sc = st_cb.clone();
+                            let rsim_sc = rsim_cb.clone();
+                            let sup_sc = sup_cb.clone();
+                            let pct_lbl_ref = dev_pct_lbl.clone();
+                            dev_scale.connect_value_changed(move |sc| {
+                                let pct = sc.value().round() as i32;
+                                pct_lbl_ref.set_label(&format!("{}%", pct));
+                                if sup_sc.get() {
+                                    return;
+                                }
+                                let (s_copy, cfg) = {
+                                    let mut st = st_sc.lock().unwrap_or_else(|e| e.into_inner());
+                                    let enabled = st.settings.is_device_enabled(&dev_id_sc);
+                                    let val = (pct as f32 / 100.0).clamp(0.0, 1.0);
+                                    let ov = st
+                                        .settings
+                                        .device_overrides
+                                        .entry(dev_id_sc.clone())
+                                        .or_insert(DeviceOverride {
+                                            enabled,
+                                            brightness: 1.0,
+                                        });
+                                    ov.brightness = val;
+                                    if ov.enabled && (ov.brightness - 1.0).abs() < 0.005 {
+                                        st.settings.device_overrides.remove(&dev_id_sc);
+                                    }
+                                    (st.settings.clone(), st.config_path.clone())
+                                };
+                                schedule_hardware_apply_debounced(&s_copy, Some(&cfg));
+                                rsim_sc();
+                            });
+
+                            grp.add(&row);
+                            rows.borrow_mut().push(row);
+                        }
+                    }
+                    glib::ControlFlow::Break
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
+            });
+        })
+    };
+    (refresh_devices)();
+
     // Profiles dropdown helper
     let refresh_profiles = {
         let profile_dropdown = profile_dropdown.clone();
+        let update_prof_btn = update_prof_btn.clone();
         let state = state.clone();
         let sup = suppress_profile.clone();
         Rc::new(move |select_name: Option<&str>| {
@@ -2299,6 +2899,7 @@ fn build_ui(app: &Application, backend_override: Option<String>) {
             let model = gtk4::StringList::new(&refs);
             profile_dropdown.set_model(Some(&model));
             profile_dropdown.set_selected(target as u32);
+            update_prof_btn.set_sensitive(target > 0);
             sup.set(false);
         })
     };
@@ -2721,6 +3322,80 @@ fn build_ui(app: &Application, backend_override: Option<String>) {
     };
 
     {
+        let apply_hi = {
+            let state = state.clone();
+            let highlight_btn = highlight_btn.clone();
+            let highlight_entry = highlight_entry.clone();
+            let rebuild_sim = rebuild_simulators.clone();
+            let sup = suppress_controls.clone();
+            Rc::new(move |hex: String, debounced: bool| {
+                let update = {
+                    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.settings.highlight.eq_ignore_ascii_case(&hex) {
+                        None
+                    } else {
+                        st.settings.highlight = hex.clone();
+                        Some((st.settings.clone(), st.config_path.clone()))
+                    }
+                };
+                sup.set(true);
+                highlight_btn.set_rgba(&parse_rgba(&hex));
+                highlight_entry.set_text(&hex);
+                sup.set(false);
+                if let Some((s_copy, cfg)) = update {
+                    if debounced {
+                        schedule_hardware_apply_debounced(&s_copy, Some(&cfg));
+                    } else {
+                        schedule_hardware_apply(&s_copy, Some(&cfg));
+                    }
+                    rebuild_sim();
+                }
+            })
+        };
+
+        let apply_btn = apply_hi.clone();
+        let sup_btn = suppress_controls.clone();
+        highlight_btn.connect_notify_local(Some("rgba"), move |btn, _| {
+            if sup_btn.get() {
+                return;
+            }
+            apply_btn(rgba_to_hex(&btn.rgba()), true);
+        });
+
+        let commit_hi = {
+            let apply_hi = apply_hi.clone();
+            let sup = suppress_controls.clone();
+            let state = state.clone();
+            Rc::new(move |entry: &gtk4::Entry| {
+                if sup.get() {
+                    return;
+                }
+                let raw = entry.text().to_string();
+                match settings::parse_color(&raw) {
+                    Ok(rgb) => apply_hi(format_color(rgb), false),
+                    Err(_) => {
+                        let cur = state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .settings
+                            .highlight
+                            .clone();
+                        sup.set(true);
+                        entry.set_text(&cur);
+                        sup.set(false);
+                    }
+                }
+            })
+        };
+        let commit_act = commit_hi.clone();
+        highlight_entry.connect_activate(move |entry| commit_act(entry));
+        let hi_focus = gtk4::EventControllerFocus::new();
+        let hi_entry_f = highlight_entry.clone();
+        hi_focus.connect_leave(move |_| commit_hi(&hi_entry_f));
+        highlight_entry.add_controller(hi_focus);
+    }
+
+    {
         let apply = apply_zone_preset.clone();
         sync_100_15_btn.connect_clicked(move |_| apply(15, 100));
     }
@@ -2762,6 +3437,33 @@ fn build_ui(app: &Application, backend_override: Option<String>) {
 
     {
         let state = state.clone();
+        let wave_size_val = wave_size_val.clone();
+        let rebuild_sim = rebuild_simulators.clone();
+        let sup = suppress_controls.clone();
+        wave_size_scale.connect_value_changed(move |sc| {
+            let pct = sc.value().round() as i32;
+            wave_size_val.set_label(&format!("{}%", pct));
+            if sup.get() {
+                return;
+            }
+            let update = {
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                if (st.settings.wave_size * 100.0).round() as i32 == pct {
+                    None
+                } else {
+                    st.settings.wave_size = (pct as f32) / 100.0;
+                    Some((st.settings.clone(), st.config_path.clone()))
+                }
+            };
+            if let Some((s_copy, cfg)) = update {
+                schedule_hardware_apply_debounced(&s_copy, Some(&cfg));
+                rebuild_sim();
+            }
+        });
+    }
+
+    {
+        let state = state.clone();
         let rebuild_sim = rebuild_simulators.clone();
         let sup = suppress_controls.clone();
         dir_dropdown.connect_selected_notify(move |dd| {
@@ -2776,6 +3478,27 @@ fn build_ui(app: &Application, backend_override: Option<String>) {
                 };
                 schedule_hardware_apply(&s_copy, Some(&cfg));
                 rebuild_sim();
+            }
+        });
+    }
+
+    {
+        let state = state.clone();
+        let da = drawing_area.clone();
+        let sup = suppress_controls.clone();
+        audio_mode_dropdown.connect_selected_notify(move |dd| {
+            if sup.get() {
+                return;
+            }
+            if let Some(&mode) = AUDIO_MODES.get(dd.selected() as usize) {
+                let (s_copy, cfg) = {
+                    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.settings.audio_mode = mode.to_string();
+                    (st.settings.clone(), st.config_path.clone())
+                };
+                record_self_write(&s_copy);
+                let _ = settings::save(&s_copy, &cfg);
+                da.queue_draw();
             }
         });
     }
@@ -3023,18 +3746,125 @@ fn build_ui(app: &Application, backend_override: Option<String>) {
         });
     }
 
-    // Refresh devices
+    // Refresh devices & Rescan daemon
     {
         let refresh = refresh_devices.clone();
         refresh_btn.connect_clicked(move |_| {
             refresh();
         });
     }
+    {
+        let refresh = refresh_devices.clone();
+        rescan_btn.connect_clicked(move |_| {
+            let _ = ipc::notify_rescan();
+            refresh();
+        });
+    }
 
-    // Profile selection (syncs EVERY control without signal loops)
+    // Engine & protocol controls (backend, FPS, OpenRGB host, include_all_openrgb)
     {
         let state = state.clone();
-        let sup_prof = suppress_profile.clone();
+        let refresh_dev = refresh_devices.clone();
+        let rebuild_sim = rebuild_simulators.clone();
+        let sup = suppress_controls.clone();
+        backend_dropdown.connect_selected_notify(move |dd| {
+            if sup.get() {
+                return;
+            }
+            let idx = dd.selected() as usize;
+            let chosen = BACKEND_CHOICES
+                .get(idx)
+                .and_then(|(id, _)| id.map(str::to_string));
+            let (s_copy, cfg) = {
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                st.settings.backend = chosen;
+                (st.settings.clone(), st.config_path.clone())
+            };
+            schedule_hardware_apply_mode(&s_copy, Some(&cfg), false, true, false);
+            refresh_dev();
+            rebuild_sim();
+        });
+    }
+    {
+        let state = state.clone();
+        let sync_anim = sync_animation_timer.clone();
+        let sup = suppress_controls.clone();
+        fps_spin.connect_value_changed(move |sp| {
+            if sup.get() {
+                return;
+            }
+            let fps = (sp.value().round() as u32).clamp(1, 60);
+            let (s_copy, cfg) = {
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                st.settings.fps = fps;
+                (st.settings.clone(), st.config_path.clone())
+            };
+            schedule_hardware_apply_debounced(&s_copy, Some(&cfg));
+            sync_anim();
+        });
+    }
+    {
+        let state = state.clone();
+        let refresh_dev = refresh_devices.clone();
+        let rebuild_sim = rebuild_simulators.clone();
+        let sup = suppress_controls.clone();
+        let commit_host = Rc::new(move |entry: &gtk4::Entry| {
+            if sup.get() {
+                return;
+            }
+            let raw = entry.text().trim().to_string();
+            let host = if raw.is_empty() {
+                "127.0.0.1:6742".to_string()
+            } else {
+                raw
+            };
+            sup.set(true);
+            entry.set_text(&host);
+            sup.set(false);
+            let changed = {
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.settings.openrgb_host == host {
+                    None
+                } else {
+                    st.settings.openrgb_host = host;
+                    Some((st.settings.clone(), st.config_path.clone()))
+                }
+            };
+            if let Some((s_copy, cfg)) = changed {
+                schedule_hardware_apply_mode(&s_copy, Some(&cfg), false, true, false);
+                refresh_dev();
+                rebuild_sim();
+            }
+        });
+        let commit_act = commit_host.clone();
+        openrgb_entry.connect_activate(move |e| commit_act(e));
+        let focus_orgb = gtk4::EventControllerFocus::new();
+        let entry_f = openrgb_entry.clone();
+        focus_orgb.connect_leave(move |_| commit_host(&entry_f));
+        openrgb_entry.add_controller(focus_orgb);
+    }
+    {
+        let state = state.clone();
+        let refresh_dev = refresh_devices.clone();
+        let rebuild_sim = rebuild_simulators.clone();
+        let sup = suppress_controls.clone();
+        include_openrgb_switch.connect_notify_local(Some("active"), move |sw, _| {
+            if sup.get() {
+                return;
+            }
+            let active = sw.is_active();
+            let (s_copy, cfg) = {
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                st.settings.include_all_openrgb = active;
+                (st.settings.clone(), st.config_path.clone())
+            };
+            schedule_hardware_apply_mode(&s_copy, Some(&cfg), false, true, false);
+            refresh_dev();
+            rebuild_sim();
+        });
+    }
+
+    let sync_widgets_from_settings: Rc<dyn Fn(&Settings)> = {
         let sup_ctrl = suppress_controls.clone();
         let power_btn = power_btn.clone();
         let bright_sc = brightness_scale.clone();
@@ -3045,6 +3875,9 @@ fn build_ui(app: &Application, backend_override: Option<String>) {
         let bar_v = bar_bright_val.clone();
         let z_reset = zones_reset_btn.clone();
         let speed_sc = speed_scale.clone();
+        let speed_v = speed_val.clone();
+        let wave_sc = wave_size_scale.clone();
+        let wave_v = wave_size_val.clone();
         let lightbar_sw = lightbar_switch.clone();
         let logo_sw = logo_switch.clone();
         let sys_lightbar_sw = sys_lightbar_switch.clone();
@@ -3052,37 +3885,17 @@ fn build_ui(app: &Application, backend_override: Option<String>) {
         let zone_sw = zone_switch.clone();
         let bar_btn = bar_color_btn.clone();
         let dir_dd = dir_dropdown.clone();
+        let audio_dd = audio_mode_dropdown.clone();
         let col_btn = color_btn.clone();
         let col_entry = color_entry.clone();
+        let hi_btn = highlight_btn.clone();
+        let hi_entry = highlight_entry.clone();
+        let backend_dd = backend_dropdown.clone();
+        let fps_sp = fps_spin.clone();
+        let orgb_ent = openrgb_entry.clone();
+        let inc_orgb_sw = include_openrgb_switch.clone();
         let mark_sw = mark_active_swatch.clone();
-        let rebuild_sim = rebuild_simulators.clone();
-        let rebuild_effs = rebuild_effects_list.clone();
-        let eff_pop = effects_populated.clone();
-        profile_dropdown.connect_selected_notify(move |dd| {
-            if sup_prof.get() {
-                return;
-            }
-            let idx = dd.selected() as usize;
-            let target = {
-                let st = state.lock().unwrap_or_else(|e| e.into_inner());
-                let mut names = vec!["Default".to_string()];
-                let mut keys: Vec<String> = st.app_data.profiles.keys().cloned().collect();
-                keys.sort();
-                names.extend(keys);
-                match names.get(idx) {
-                    Some(n) if n == "Default" => Settings::default(),
-                    Some(n) => match st.app_data.profiles.get(n) {
-                        Some(s) => s.clone(),
-                        None => return,
-                    },
-                    None => return,
-                }
-            };
-            let (s_copy, cfg) = {
-                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-                st.settings = target.clone();
-                (st.settings.clone(), st.config_path.clone())
-            };
+        Rc::new(move |target: &Settings| {
             sup_ctrl.set(true);
             power_btn.set_active(target.enabled);
             let master_pct = if target.enabled {
@@ -3098,7 +3911,12 @@ fn build_ui(app: &Application, backend_override: Option<String>) {
             kbd_v.set_label(&format_pct(km));
             bar_v.set_label(&format_pct(sm));
             z_reset.set_sensitive((km - 1.0).abs() > 0.005 || (sm - 1.0).abs() > 0.005);
-            speed_sc.set_value(target.speed as f64 * 100.0);
+            let spd_pct = (target.speed * 100.0).round() as i32;
+            speed_sc.set_value(f64::from(spd_pct));
+            speed_v.set_label(&format!("{}%", spd_pct));
+            let wave_pct = (target.wave_size * 100.0).round() as i32;
+            wave_sc.set_value(f64::from(wave_pct));
+            wave_v.set_label(&format!("{}%", wave_pct));
             lightbar_sw.set_active(target.lightbar_enabled);
             logo_sw.set_active(target.logo_enabled);
             sys_lightbar_sw.set_active(target.lightbar_enabled);
@@ -3110,20 +3928,101 @@ fn build_ui(app: &Application, backend_override: Option<String>) {
             if let Some(pos) = DIRECTIONS.iter().position(|&d| d == target.direction) {
                 dir_dd.set_selected(pos as u32);
             }
+            if let Some(pos) = AUDIO_MODES.iter().position(|&m| m == target.audio_mode) {
+                audio_dd.set_selected(pos as u32);
+            }
             col_btn.set_rgba(&parse_rgba(&target.color));
             col_entry.set_text(&target.color);
+            hi_btn.set_rgba(&parse_rgba(&target.highlight));
+            hi_entry.set_text(&target.highlight);
             bar_btn.set_rgba(&parse_rgba(
                 target.bar_color.as_deref().unwrap_or(&target.color),
             ));
+            backend_dd.set_selected(backend_index_for(target.backend.as_deref()));
+            fps_sp.set_value(f64::from(target.fps.clamp(1, 60)));
+            orgb_ent.set_text(&target.openrgb_host);
+            inc_orgb_sw.set_active(target.include_all_openrgb);
             mark_sw(&target.color);
             sup_ctrl.set(false);
+        })
+    };
+
+    // Profile selection (syncs EVERY control without signal loops)
+    {
+        let state = state.clone();
+        let sup_prof = suppress_profile.clone();
+        let upd_btn = update_prof_btn.clone();
+        let sync_widgets = sync_widgets_from_settings.clone();
+        let rebuild_sim = rebuild_simulators.clone();
+        let rebuild_effs = rebuild_effects_list.clone();
+        let eff_pop = effects_populated.clone();
+        let refresh_dev = refresh_devices.clone();
+        profile_dropdown.connect_selected_notify(move |dd| {
+            let idx = dd.selected() as usize;
+            upd_btn.set_sensitive(idx > 0);
+            if sup_prof.get() {
+                return;
+            }
+            let target = {
+                let st = state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut names = vec!["Default".to_string()];
+                let mut keys: Vec<String> = st.app_data.profiles.keys().cloned().collect();
+                keys.sort();
+                names.extend(keys);
+                match names.get(idx) {
+                    Some(n) if n == "Default" => Settings::default(),
+                    Some(n) => match st.app_data.profiles.get(n) {
+                        Some(s) => s.clone(),
+                        None => return,
+                    },
+                    None => return,
+                }
+            };
+            let (s_copy, cfg, topo_changed) = {
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                let topo_changed = st.settings.disabled_devices != target.disabled_devices
+                    || st.settings.device_overrides != target.device_overrides
+                    || st.settings.backend != target.backend
+                    || st.settings.openrgb_host != target.openrgb_host
+                    || st.settings.include_all_openrgb != target.include_all_openrgb;
+                st.settings = target.clone();
+                (st.settings.clone(), st.config_path.clone(), topo_changed)
+            };
+            sync_widgets(&target);
             if eff_pop.get() {
                 if let Some(ref f) = *rebuild_effs.borrow() {
                     f();
                 }
             }
+            if topo_changed {
+                refresh_dev();
+            }
             schedule_hardware_apply(&s_copy, Some(&cfg));
             rebuild_sim();
+        });
+    }
+
+    // Update selected profile in-place
+    {
+        let state = state.clone();
+        let dd = profile_dropdown.clone();
+        update_prof_btn.connect_clicked(move |_| {
+            let idx = dd.selected() as usize;
+            if idx == 0 {
+                return;
+            }
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut names = vec!["Default".to_string()];
+            let mut keys: Vec<String> = st.app_data.profiles.keys().cloned().collect();
+            keys.sort();
+            names.extend(keys);
+            if let Some(name) = names.get(idx).cloned() {
+                if name != "Default" {
+                    let cur = st.settings.clone();
+                    st.app_data.profiles.insert(name, cur);
+                    let _ = save_app_data(&st.app_data, &st.profiles_path);
+                }
+            }
         });
     }
 
@@ -3198,6 +4097,67 @@ fn build_ui(app: &Application, backend_override: Option<String>) {
         });
     }
 
+    // Live gio::FileMonitor reload of settings.json without feedback loops
+    let config_monitor = gio::File::for_path(&config_path)
+        .monitor_file(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE)
+        .ok();
+    if let Some(ref mon) = config_monitor {
+        let state = state.clone();
+        let sync_widgets = sync_widgets_from_settings.clone();
+        let rebuild_sim = rebuild_simulators.clone();
+        let rebuild_effs = rebuild_effects_list.clone();
+        let eff_pop = effects_populated.clone();
+        let refresh_dev = refresh_devices.clone();
+        mon.connect_changed(move |_, _, _, event| {
+            if !matches!(
+                event,
+                gio::FileMonitorEvent::Changed
+                    | gio::FileMonitorEvent::ChangesDoneHint
+                    | gio::FileMonitorEvent::Created
+                    | gio::FileMonitorEvent::MovedIn
+            ) {
+                return;
+            }
+            let cfg_path = {
+                state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .config_path
+                    .clone()
+            };
+            let reloaded = settings::load(&cfg_path);
+            if is_recent_self_write(&reloaded) {
+                return;
+            }
+            let (changed, topo_changed) = {
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.settings == reloaded {
+                    (false, false)
+                } else {
+                    let topo = st.settings.disabled_devices != reloaded.disabled_devices
+                        || st.settings.device_overrides != reloaded.device_overrides
+                        || st.settings.backend != reloaded.backend
+                        || st.settings.openrgb_host != reloaded.openrgb_host
+                        || st.settings.include_all_openrgb != reloaded.include_all_openrgb;
+                    st.settings = reloaded.clone();
+                    (true, topo)
+                }
+            };
+            if changed {
+                sync_widgets(&reloaded);
+                if eff_pop.get() {
+                    if let Some(ref f) = *rebuild_effs.borrow() {
+                        f();
+                    }
+                }
+                if topo_changed {
+                    refresh_dev();
+                }
+                rebuild_sim();
+            }
+        });
+    }
+
     // Runtime Language switch (RU / EN)
     {
         let state = state.clone();
@@ -3206,6 +4166,7 @@ fn build_ui(app: &Application, backend_override: Option<String>) {
         let tab_s = tab_system_page.clone();
         let color_title = color_title.clone();
         let custom_color_label = custom_color_label.clone();
+        let highlight_color_label = highlight_color_label.clone();
         let lightbar_label = lightbar_label.clone();
         let logo_label = logo_label.clone();
         let zone_label = zone_label.clone();
@@ -3219,6 +4180,7 @@ fn build_ui(app: &Application, backend_override: Option<String>) {
         let sys_lb_row_lang = sys_lb_row.clone();
         let sys_lg_row_lang = sys_lg_row.clone();
         let speed_label = speed_label.clone();
+        let wave_size_label = wave_size_label.clone();
         let dir_label = dir_label.clone();
         let sync_title = sync_title.clone();
         let audio_label = audio_label.clone();
@@ -3228,9 +4190,19 @@ fn build_ui(app: &Application, backend_override: Option<String>) {
         let effects_group = effects_group.clone();
         let devices_group = devices_group.clone();
         let refresh_btn = refresh_btn.clone();
+        let daemon_group_lang = daemon_group.clone();
+        let daemon_row_lang = daemon_row.clone();
+        let rescan_btn_lang = rescan_btn.clone();
+        let engine_group_lang = engine_group.clone();
+        let backend_row_lang = backend_row.clone();
+        let backend_dd_lang = backend_dropdown.clone();
+        let fps_row_lang = fps_row.clone();
+        let openrgb_row_lang = openrgb_row.clone();
+        let include_openrgb_row_lang = include_openrgb_row.clone();
         let profiles_group = profiles_group.clone();
         let profile_row = profile_row.clone();
         let save_prof_btn = save_prof_btn.clone();
+        let update_prof_btn_lang = update_prof_btn.clone();
         let del_prof_btn = del_prof_btn.clone();
         let lang_group = lang_group.clone();
         let lang_row = lang_row.clone();
@@ -3238,6 +4210,7 @@ fn build_ui(app: &Application, backend_override: Option<String>) {
         let update_status = update_status_strip.clone();
         let rebuild_effs = rebuild_effects_list.clone();
         let eff_pop = effects_populated.clone();
+        let sup_ctrl = suppress_controls.clone();
 
         lang_dropdown.connect_selected_notify(move |dd| {
             let lang = if dd.selected() == 0 {
@@ -3257,6 +4230,7 @@ fn build_ui(app: &Application, backend_override: Option<String>) {
             tab_s.set_title(Some(tr.tab_system));
             color_title.set_label(tr.color_section);
             custom_color_label.set_label(tr.custom_color);
+            highlight_color_label.set_label(tr.highlight_color);
             lightbar_label.set_label(tr.lightbar_power);
             logo_label.set_label(tr.logo_power);
             zone_label.set_label(tr.secondary_zone);
@@ -3275,6 +4249,7 @@ fn build_ui(app: &Application, backend_override: Option<String>) {
             sys_lg_row_lang.set_title(tr.logo_power);
             sys_lg_row_lang.set_subtitle(tr.logo_sub);
             speed_label.set_label(tr.speed);
+            wave_size_label.set_label(tr.wave_size);
             dir_label.set_label(tr.direction);
             sync_title.set_label(tr.live_sync_section);
             audio_label.set_label(tr.audio_mode);
@@ -3283,9 +4258,26 @@ fn build_ui(app: &Application, backend_override: Option<String>) {
             effects_group.set_title(tr.all_presets_group);
             devices_group.set_title(tr.devices_group);
             refresh_btn.set_label(tr.refresh);
+            daemon_group_lang.set_title(tr.daemon_group);
+            daemon_row_lang.set_title(tr.daemon_row_title);
+            rescan_btn_lang.set_label(tr.rescan);
+            engine_group_lang.set_title(tr.engine_group);
+            backend_row_lang.set_title(tr.backend_label);
+            let b_sel = backend_dd_lang.selected();
+            let b_labels = backend_dropdown_labels(tr.backend_auto);
+            let b_refs: Vec<&str> = b_labels.iter().map(|s| s.as_str()).collect();
+            sup_ctrl.set(true);
+            backend_dd_lang.set_model(Some(&gtk4::StringList::new(&b_refs)));
+            backend_dd_lang.set_selected(b_sel);
+            sup_ctrl.set(false);
+            fps_row_lang.set_title(tr.fps_label);
+            openrgb_row_lang.set_title(tr.openrgb_host_label);
+            include_openrgb_row_lang.set_title(tr.include_all_openrgb_label);
+            include_openrgb_row_lang.set_subtitle(tr.include_all_openrgb_sub);
             profiles_group.set_title(tr.profiles_group);
             profile_row.set_title(tr.active_profile);
             save_prof_btn.set_label(tr.save);
+            update_prof_btn_lang.set_label(tr.update);
             del_prof_btn.set_label(tr.delete);
             lang_group.set_title(tr.language_group);
             lang_row.set_title(tr.language_label);
@@ -3303,13 +4295,16 @@ fn build_ui(app: &Application, backend_override: Option<String>) {
         });
     }
 
-    // Lazily populate Effects tab on first visit, and trigger redraw when returning to Control tab
+    // Lazily populate Effects tab on first visit, refresh System tab status, and redraw Control tab
     {
         let sync_anim = sync_animation_timer.clone();
         let rebuild_effs = rebuild_effects_list.clone();
         let eff_pop = effects_populated.clone();
+        let daemon_row_vis = daemon_row.clone();
+        let st_vis = state.clone();
         stack.connect_visible_child_name_notify(move |stk| {
-            if stk.visible_child_name().as_deref() == Some("effects") && !eff_pop.get() {
+            let name = stk.visible_child_name();
+            if name.as_deref() == Some("effects") && !eff_pop.get() {
                 eff_pop.set(true);
                 if let Some(ref f) = *rebuild_effs.borrow() {
                     f();
@@ -3318,12 +4313,20 @@ fn build_ui(app: &Application, backend_override: Option<String>) {
                 unsafe {
                     libc::malloc_trim(0);
                 }
+            } else if name.as_deref() == Some("system") {
+                let lang = st_vis.lock().unwrap_or_else(|e| e.into_inner()).language;
+                let tr = i18n(lang);
+                daemon_row_vis.set_subtitle(if ipc::is_daemon_active() {
+                    tr.daemon_active
+                } else {
+                    tr.daemon_inactive
+                });
             }
             sync_anim();
         });
     }
 
-    // Clean teardown of all timers, audio capture, PauseGuard, thermal restore, Rc cycle, and pending saves on close
+    // Clean teardown of all timers, file monitor, audio capture, PauseGuard, thermal restore, Rc cycle, and pending saves on close
     {
         let st_close = state.clone();
         let a_src = anim_source.clone();
@@ -3331,7 +4334,11 @@ fn build_ui(app: &Application, backend_override: Option<String>) {
         let au_src = audio_source.clone();
         let th_src = thermal_source.clone();
         let eff_slot = rebuild_effects_list.clone();
+        let mon_close = config_monitor;
         window.connect_close_request(move |_| {
+            if let Some(ref mon) = mon_close {
+                mon.cancel();
+            }
             if let Some(id) = a_src.borrow_mut().take() {
                 id.remove();
             }

@@ -42,7 +42,45 @@ pub const HEIGHT: f32 = FN_ROW_HEIGHT + 5.0;
 
 use std::sync::OnceLock;
 
+use crate::registry::LayoutDescriptor;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LayoutProfile {
+    AnsiFull,
+    IsoFull,
+    AnsiTkl,
+    Ansi75,
+    Ansi65,
+    Ansi60,
+}
+
+impl LayoutProfile {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "ansi" | "ansi-full" | "ansi_full" | "full" | "100%" => Some(Self::AnsiFull),
+            "iso" | "iso-full" | "iso_full" => Some(Self::IsoFull),
+            "tkl" | "ansi-tkl" | "ansi_tkl" | "80%" => Some(Self::AnsiTkl),
+            "75" | "ansi-75" | "ansi_75" | "75%" => Some(Self::Ansi75),
+            "65" | "ansi-65" | "ansi_65" | "65%" => Some(Self::Ansi65),
+            "60" | "ansi-60" | "ansi_60" | "60%" => Some(Self::Ansi60),
+            _ => None,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::AnsiFull => "ansi-full",
+            Self::IsoFull => "iso-full",
+            Self::AnsiTkl => "ansi-tkl",
+            Self::Ansi75 => "ansi-75",
+            Self::Ansi65 => "ansi-65",
+            Self::Ansi60 => "ansi-60",
+        }
+    }
+}
+
 static CACHED_KEYS: OnceLock<Vec<KeySpec>> = OnceLock::new();
+static CACHED_GRID_2D: OnceLock<[[u8; 16]; 6]> = OnceLock::new();
 
 /// Borrow the static cached keyboard layout (zero heap allocation after first call).
 pub fn keys() -> &'static [KeySpec] {
@@ -51,6 +89,110 @@ pub fn keys() -> &'static [KeySpec] {
 
 pub fn get_keys() -> Vec<KeySpec> {
     keys().to_vec()
+}
+
+/// Return a static 6x16 grid mapping normalized `(row, col)` cells to the nearest HID key code.
+pub fn grid_2d_key_table() -> &'static [[u8; 16]; 6] {
+    CACHED_GRID_2D.get_or_init(|| {
+        let all = keys();
+        let mut table = [[0u8; 16]; 6];
+        for (row, row_cells) in table.iter_mut().enumerate() {
+            let ny = (row as f32 + 0.5) / 6.0;
+            for (col, cell) in row_cells.iter_mut().enumerate() {
+                let nx = (col as f32 + 0.5) / 16.0;
+                let mut best_code = 0x2Cu8;
+                let mut best_d2 = f32::MAX;
+                for k in all {
+                    let (kx, ky) = normalized_center(k);
+                    let dx = kx - nx;
+                    let dy = ky - ny;
+                    let d2 = dx * dx + dy * dy;
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_code = k.code;
+                    }
+                }
+                *cell = best_code;
+            }
+        }
+        table
+    })
+}
+
+/// Return the canonical key specs for a built-in keyboard form-factor profile.
+pub fn keys_for(profile: LayoutProfile) -> Vec<KeySpec> {
+    let base = keys();
+    let ansi_filter = |k: &KeySpec| -> Option<KeySpec> {
+        if k.code == 0x64 || k.code == 0x32 {
+            return None;
+        }
+        let mut copy = *k;
+        if copy.code == 0x28 && copy.iso_enter {
+            copy.x = 12.75;
+            copy.y = FN_ROW_HEIGHT + 2.0;
+            copy.w = 2.25;
+            copy.h = 1.0;
+            copy.iso_enter = false;
+        } else if copy.code == 0xE1 {
+            copy.w = 2.25;
+        }
+        Some(copy)
+    };
+
+    match profile {
+        LayoutProfile::IsoFull => base.iter().filter(|k| !k.ansi_only).copied().collect(),
+        LayoutProfile::AnsiFull => base.iter().filter_map(ansi_filter).collect(),
+        LayoutProfile::AnsiTkl => base
+            .iter()
+            .filter_map(ansi_filter)
+            .filter(|k| k.x < NUMPAD_X)
+            .collect(),
+        LayoutProfile::Ansi75 => base
+            .iter()
+            .filter_map(ansi_filter)
+            .filter(|k| k.x < NUMPAD_X && !matches!(k.code, 0x46..=0x4E))
+            .collect(),
+        LayoutProfile::Ansi65 => base
+            .iter()
+            .filter_map(ansi_filter)
+            .filter(|k| {
+                k.x < NUMPAD_X
+                    && (k.y >= FN_ROW_HEIGHT || k.code == 0x29)
+                    && !matches!(k.code, 0x46 | 0x47 | 0x48 | 0x49 | 0x4C)
+            })
+            .collect(),
+        LayoutProfile::Ansi60 => base
+            .iter()
+            .filter_map(ansi_filter)
+            .filter(|k| {
+                k.x < NUMPAD_X
+                    && (k.y >= FN_ROW_HEIGHT || k.code == 0x29)
+                    && !matches!(k.code, 0x46..=0x52)
+            })
+            .collect(),
+    }
+}
+
+/// Look up a layout descriptor by ID across custom `layouts.d` files and built-in profiles.
+pub fn find_layout_descriptor(name: &str) -> Option<LayoutDescriptor> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let custom = crate::registry::custom_layouts();
+    if let Some(found) = custom
+        .into_iter()
+        .find(|l| l.id.eq_ignore_ascii_case(trimmed))
+    {
+        return Some(found);
+    }
+    let target_id = LayoutProfile::from_name(trimmed)
+        .map(|p| p.id())
+        .unwrap_or(trimmed);
+    crate::registry::default_layouts()
+        .iter()
+        .find(|l| l.id.eq_ignore_ascii_case(target_id))
+        .cloned()
 }
 
 fn build_keys() -> Vec<KeySpec> {

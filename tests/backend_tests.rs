@@ -31,11 +31,11 @@ fn test_all_50_effects_populate_alc_zones_and_render_frames() {
             "Effect '{}' is missing ANSI key 0x31",
             eff.id
         );
-        for zid in 0..6usize {
+        for (zid, alc_key) in scene.alc_keys.iter().enumerate() {
             assert!(
-                scene.alc_keys[zid].mode == r_rgb::protocol::MODE_EFFECT
-                    || scene.alc_keys[zid].mode == r_rgb::protocol::MODE_STATIC
-                    || scene.alc_keys[zid].mode == r_rgb::protocol::MODE_REACTIVE,
+                alc_key.mode == r_rgb::protocol::MODE_EFFECT
+                    || alc_key.mode == r_rgb::protocol::MODE_STATIC
+                    || alc_key.mode == r_rgb::protocol::MODE_REACTIVE,
                 "Effect '{}' has invalid ALC zone {} mode",
                 eff.id,
                 zid
@@ -254,6 +254,7 @@ fn test_rgb_frame_sampling_and_luminance() {
         zones_3: [(255, 0, 0), (0, 255, 0), (0, 0, 255)],
         alc_zones: [(0, 0, 0); 6],
         average: (255, 255, 255),
+        ..Default::default()
     };
     assert_eq!(frame.sample_normalized(0.0), (255, 0, 0));
     assert_eq!(frame.sample_normalized(1.0), (0, 0, 255));
@@ -911,6 +912,7 @@ fn test_backend_manager_apply_settings_scoped_mocks() {
             },
             writable: true,
             meta: String::new(),
+            device_id: "mock:kbd".to_string(),
         },
         calls: pri_calls.clone(),
     };
@@ -930,6 +932,7 @@ fn test_backend_manager_apply_settings_scoped_mocks() {
             },
             writable: true,
             meta: String::new(),
+            device_id: "mock:alc".to_string(),
         },
         calls: sec_calls.clone(),
     };
@@ -977,6 +980,7 @@ fn test_backend_audit_fixes() {
         },
         writable: true,
         meta: String::new(),
+        device_id: "mock:dev".to_string(),
     };
 
     // 1. Logitech: cycle/breathing brightness scaling + candle non-color selection
@@ -1289,6 +1293,7 @@ fn test_backend_audit_fixes() {
             },
             writable: true,
             meta: "red green blue".into(),
+            device_id: "sysfs:mock".into(),
         };
         let mut be = sysfs_leds::SysfsLedBackend::open(dev).unwrap();
         let f = RgbFrame::solid((11, 22, 33));
@@ -1302,4 +1307,612 @@ fn test_backend_audit_fixes() {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn test_registry_bounded_loader_and_security() {
+    use r_rgb::registry::{
+        default_devices, default_layouts, load_devices_from_dirs, load_layouts_from_dirs,
+        parse_vid_pid, MAX_REGISTRY_BYTES,
+    };
+
+    assert_eq!(parse_vid_pid("0x1038"), Some(0x1038));
+    assert_eq!(parse_vid_pid("1B1C"), Some(0x1B1C));
+    assert_eq!(parse_vid_pid("0xFF60"), Some(0xFF60));
+    assert_eq!(parse_vid_pid(""), None);
+    assert_eq!(parse_vid_pid("0x12345"), None);
+    assert_eq!(parse_vid_pid("zzzz"), None);
+
+    assert!(!default_devices().is_empty());
+    assert!(!default_layouts().is_empty());
+    for entry in default_devices() {
+        let lower = entry.name.to_lowercase();
+        for brand in [
+            "steelseries",
+            "razer",
+            "corsair",
+            "logitech",
+            "wooting",
+            "msi",
+        ] {
+            assert!(
+                !lower.contains(brand),
+                "registry default label '{}' contains brand '{}'",
+                entry.name,
+                brand
+            );
+        }
+    }
+
+    let tmp = std::env::temp_dir().join(format!("rrgb_reg_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let dev_dir = tmp.join("devices.d");
+    let lay_dir = tmp.join("layouts.d");
+    std::fs::create_dir_all(&dev_dir).unwrap();
+    std::fs::create_dir_all(&lay_dir).unwrap();
+
+    // Valid device descriptor JSON
+    std::fs::write(
+        dev_dir.join("01_valid.json"),
+        r#"[{"vid":"0xCAFE","pid":"0xBABE","name":"Custom HID Keyboard","protocol_family":"qmk-via","per_key":false,"zones":1}]"#,
+    )
+    .unwrap();
+    // Invalid JSON ignored safely
+    std::fs::write(dev_dir.join("02_bad.json"), "{not valid json").unwrap();
+    // Oversized file (> 1 MiB) rejected
+    let big = " ".repeat((MAX_REGISTRY_BYTES + 128) as usize);
+    std::fs::write(dev_dir.join("03_big.json"), big).unwrap();
+    // Symlink rejected via O_NOFOLLOW
+    let target_file = tmp.join("real.json");
+    std::fs::write(
+        &target_file,
+        r#"[{"vid":"0xDEAD","pid":"0xBEEF","name":"Symlink Device","protocol_family":"qmk-via"}]"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    let _ = std::os::unix::fs::symlink(&target_file, dev_dir.join("04_link.json"));
+
+    let loaded_devs = load_devices_from_dirs(std::slice::from_ref(&dev_dir));
+    assert_eq!(loaded_devs.len(), 1);
+    assert_eq!(loaded_devs[0].name, "Custom HID Keyboard");
+
+    // Valid layout descriptor JSON
+    std::fs::write(
+        lay_dir.join("01_lay.json"),
+        r#"{"id":"mini","width":4.0,"height":1.0,"keys":[{"code":4,"label":"A","x":0.0,"y":0.0,"w":1.0,"h":1.0}]}"#,
+    )
+    .unwrap();
+    let loaded_lays = load_layouts_from_dirs(std::slice::from_ref(&lay_dir));
+    assert_eq!(loaded_lays.len(), 1);
+    assert_eq!(loaded_lays[0].id, "mini");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_layout_profiles_and_grid_2d_table() {
+    use r_rgb::layout::{grid_2d_key_table, keys_for, LayoutProfile};
+
+    assert_eq!(
+        LayoutProfile::from_name("ansi"),
+        Some(LayoutProfile::AnsiFull)
+    );
+    assert_eq!(
+        LayoutProfile::from_name("iso"),
+        Some(LayoutProfile::IsoFull)
+    );
+    assert_eq!(
+        LayoutProfile::from_name("tkl"),
+        Some(LayoutProfile::AnsiTkl)
+    );
+    assert_eq!(LayoutProfile::from_name("75%"), Some(LayoutProfile::Ansi75));
+    assert_eq!(LayoutProfile::from_name("65%"), Some(LayoutProfile::Ansi65));
+    assert_eq!(LayoutProfile::from_name("60%"), Some(LayoutProfile::Ansi60));
+    assert_eq!(LayoutProfile::from_name("nonexistent"), None);
+
+    let full = keys_for(LayoutProfile::AnsiFull);
+    let tkl = keys_for(LayoutProfile::AnsiTkl);
+    let k60 = keys_for(LayoutProfile::Ansi60);
+    assert!(full.len() > tkl.len());
+    assert!(tkl.len() > k60.len());
+
+    let table = grid_2d_key_table();
+    assert_eq!(table.len(), 6);
+    assert_eq!(table[0].len(), 16);
+    assert!(table.iter().flatten().any(|&code| code != 0));
+}
+
+#[test]
+fn test_settings_device_overrides_and_default_language() {
+    use r_rgb::settings::{AppData, DeviceOverride, Settings};
+
+    let mut s = Settings {
+        enabled: true,
+        effect: "static".to_string(),
+        color: "#00ff00".to_string(),
+        ..Default::default()
+    };
+    assert!(s.is_device_enabled("usb:1038:1122:1-7"));
+    assert!((s.device_brightness_scale("usb:1038:1122:1-7") - 1.0).abs() < 1e-4);
+
+    s.set_device_enabled("usb:1038:1122:1-7", false);
+    assert!(!s.is_device_enabled("usb:1038:1122:1-7"));
+    let h1 = s.kbd_state_hash();
+
+    s.set_device_enabled("usb:1038:1122:1-7", true);
+    assert!(s.is_device_enabled("usb:1038:1122:1-7"));
+    assert_ne!(h1, s.kbd_state_hash());
+
+    s.device_overrides.insert(
+        "usb:1038:1122:1-7".to_string(),
+        DeviceOverride {
+            enabled: true,
+            brightness: 2.5, // should clamp to 1.0
+        },
+    );
+    s.audio_mode = "invalid_mode".to_string();
+    s.sanitize();
+    assert_eq!(s.audio_mode, "spectrum");
+    assert!((s.device_brightness_scale("usb:1038:1122:1-7") - 1.0).abs() < 1e-4);
+
+    let mut s2 = s.clone();
+    s2.palette.push("#ff00ff".to_string());
+    assert!(!s.kbd_effective_eq(&s2));
+    assert_ne!(s.kbd_state_hash(), s2.kbd_state_hash());
+
+    let lang = AppData::default_language();
+    assert!(lang == "en" || lang == "ru");
+}
+
+#[test]
+fn test_match_entry_multi_collection_and_non_usb_buses() {
+    use r_rgb::backends::{corsair, logitech, qmk_via, razer, wooting, HidEntry};
+    use std::path::PathBuf;
+
+    let make_entry = |bus: u16, vid: u16, pid: u16, iface: &str, desc: Vec<u8>| HidEntry {
+        dev_path: PathBuf::from("/dev/hidraw99"),
+        sysfs_path: PathBuf::from("/sys/class/hidraw/hidraw99"),
+        bus,
+        vendor_id: vid,
+        product_id: pid,
+        hid_id: format!("{:04X}:{:04X}:{:04X}", bus, vid, pid),
+        name: "Test HID".to_string(),
+        interface: Some(iface.to_string()),
+        report_descriptor: desc,
+        writable: true,
+    };
+
+    // Multi-collection descriptor containing Usage Page 0xFF60 + Usage 0x61 in 2nd collection
+    let multi_desc = vec![
+        0x05, 0x01, // Usage Page (Generic Desktop)
+        0x09, 0x06, // Usage (Keyboard)
+        0xA1, 0x01, // Collection (Application)
+        0xC0, // End Collection
+        0x06, 0x60, 0xFF, // Usage Page (0xFF60)
+        0x09, 0x61, // Usage (0x61)
+        0xA1, 0x01, // Collection (Application)
+        0xC0, // End Collection
+    ];
+    let qmk_bt = make_entry(0x05, 0xFEED, 0x6060, ":1.1", multi_desc.clone());
+    assert!(qmk_bt.has_usage_page_and_usage(0xFF60, 0x61));
+    assert!(qmk_via::match_entry(&qmk_bt).is_some());
+
+    let qmk_i2c = make_entry(0x18, 0xFEED, 0x6061, ":1.1", multi_desc);
+    assert!(qmk_via::match_entry(&qmk_i2c).is_some());
+
+    let rz = make_entry(0x03, razer::RAZER_VID, 0x0241, ":1.0", vec![]);
+    let rz_dev = razer::match_entry(&rz).expect("razer match_entry");
+    assert!(rz_dev.device_id.starts_with("usb:1532:0241:"));
+
+    let cs = make_entry(0x03, corsair::CORSAIR_VID, 0x1B11, ":1.1", vec![]);
+    let cs_dev = corsair::match_entry(&cs).expect("corsair legacy match_entry");
+    assert!(cs_dev.device_id.starts_with("usb:1b1c:1b11:"));
+
+    let lg = make_entry(0x03, logitech::LOGITECH_VID, 0xC336, ":1.1", vec![]);
+    let lg_dev = logitech::match_entry(&lg).expect("logitech G213 match_entry");
+    assert_eq!(lg_dev.meta, "g213");
+
+    let wt = make_entry(
+        0x03,
+        0x31E3,
+        0x1300,
+        ":1.2",
+        vec![0x06, 0x54, 0xFF, 0x09, 0x01, 0xA1, 0x01, 0xC0],
+    );
+    let wt_dev = wooting::match_entry(&wt).expect("wooting match_entry");
+    assert!(wt_dev.device_id.starts_with("usb:31e3:1300:"));
+}
+
+#[test]
+fn test_corsair_legacy_chunking_and_bragi_per_key_packets() {
+    use r_rgb::backends::{corsair, BackendKind, Capabilities, DiscoveredDevice, RgbBackend};
+    use r_rgb::RgbFrame;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    struct MockCorsair(Arc<Mutex<Vec<[u8; corsair::CORSAIR_PACKET_LEN]>>>);
+    impl corsair::CorsairWriter for MockCorsair {
+        fn send_packet(&mut self, pkt: &[u8; corsair::CORSAIR_PACKET_LEN]) -> std::io::Result<()> {
+            self.0.lock().unwrap().push(*pkt);
+            Ok(())
+        }
+    }
+
+    // Legacy (>60 LEDs chunking across R,G,B channels + unlock + commit)
+    let leg_log = Arc::new(Mutex::new(Vec::new()));
+    let leg_dev = DiscoveredDevice {
+        backend: BackendKind::Corsair,
+        path: PathBuf::from("/dev/null"),
+        vendor_id: corsair::CORSAIR_VID,
+        product_id: 0x1B11,
+        name: "Mock Legacy".into(),
+        capabilities: Capabilities {
+            color: true,
+            per_key: true,
+            direct_frames: true,
+            zones: 1,
+            ..Default::default()
+        },
+        writable: true,
+        meta: "legacy".into(),
+        device_id: "usb:1b1c:1b11:mock".into(),
+    };
+    let mut leg =
+        corsair::CorsairBackend::with_writer(leg_dev, Box::new(MockCorsair(leg_log.clone())));
+    leg.apply_frame(&RgbFrame::solid((200, 100, 50))).unwrap();
+    let leg_pkts = leg_log.lock().unwrap().clone();
+    assert_eq!(leg_pkts[0][0..3], [0x07, 0x05, 0x02]); // legacy software unlock
+    assert!(leg_pkts.iter().any(|p| p[0] == 0x7F && p[3] > 0)); // >60 LED chunk offset
+    assert_eq!(leg_pkts.last().unwrap()[0..2], [0x07, 0x28]); // commit
+
+    // Bragi per_key: true (software mode + open + header + continuation + commit)
+    let br_log = Arc::new(Mutex::new(Vec::new()));
+    let br_dev = DiscoveredDevice {
+        backend: BackendKind::Corsair,
+        path: PathBuf::from("/dev/null"),
+        vendor_id: corsair::CORSAIR_VID,
+        product_id: 0x1B7C,
+        name: "Mock Bragi".into(),
+        capabilities: Capabilities {
+            color: true,
+            per_key: true,
+            direct_frames: true,
+            zones: 1,
+            ..Default::default()
+        },
+        writable: true,
+        meta: "bragi".into(),
+        device_id: "usb:1b1c:1b7c:mock".into(),
+    };
+    let mut br =
+        corsair::CorsairBackend::with_writer(br_dev, Box::new(MockCorsair(br_log.clone())));
+    br.apply_frame(&RgbFrame::solid((10, 200, 250))).unwrap();
+    let br_pkts = br_log.lock().unwrap().clone();
+    assert_eq!(br_pkts[0][0..2], [0x08, 0x01]); // software mode
+    assert_eq!(br_pkts[1][0..2], [0x08, 0x0D]); // open handle
+    assert!(br_pkts.iter().any(|p| p[0] == 0x08 && p[1] == 0x07)); // continuation
+    assert_eq!(br_pkts.last().unwrap()[0..2], [0x08, 0x05]); // commit
+}
+
+#[test]
+fn test_razer_legacy_03_and_custom_row_frame() {
+    use r_rgb::backends::{razer, BackendKind, Capabilities, DiscoveredDevice, RgbBackend};
+    use r_rgb::{build_scene, settings::Settings, RgbFrame};
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    struct MockRazer(Arc<Mutex<Vec<[u8; razer::RAZER_REPORT_LEN]>>>);
+    impl razer::RazerWriter for MockRazer {
+        fn send_report(&mut self, report: [u8; razer::RAZER_REPORT_LEN]) -> std::io::Result<()> {
+            self.0.lock().unwrap().push(report);
+            Ok(())
+        }
+    }
+
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let dev = DiscoveredDevice {
+        backend: BackendKind::RazerChroma,
+        path: PathBuf::from("/dev/null"),
+        vendor_id: razer::RAZER_VID,
+        product_id: 0x0203,
+        name: "Mock Legacy 03".into(),
+        capabilities: Capabilities {
+            color: true,
+            per_key: true,
+            direct_frames: true,
+            zones: 1,
+            ..Default::default()
+        },
+        writable: true,
+        meta: "tx=ff;rows=6;cols=22".into(),
+        device_id: "usb:1532:0203:mock".into(),
+    };
+    let mut be = razer::RazerBackend::with_writer(dev, 0xFF, Box::new(MockRazer(log.clone())));
+    be.set_legacy_03(true);
+    assert!(be.is_legacy_03());
+
+    let s = Settings {
+        enabled: true,
+        effect: "static".to_string(),
+        color: "#00ff00".to_string(),
+        brightness: 0.8,
+        ..Default::default()
+    };
+    be.apply_scene_ex(&build_scene(&s), &s, true).unwrap();
+    assert!(log.lock().unwrap().iter().any(|r| r[6] == 0x03)); // standard class 0x03
+
+    log.lock().unwrap().clear();
+    be.apply_frame(&RgbFrame::solid((255, 0, 128))).unwrap();
+    let frame_pkts = log.lock().unwrap().clone();
+    // 2 legacy init reports (led_state + brightness) + 6 custom rows + 1 apply = 9
+    assert_eq!(frame_pkts.len(), 9);
+    assert_eq!(frame_pkts[2][6], 0x03);
+    assert_eq!(frame_pkts[2][7], 0x0B); // standard custom row
+                                        // Identical frame is skipped via digest cache
+    log.lock().unwrap().clear();
+    be.apply_frame(&RgbFrame::solid((255, 0, 128))).unwrap();
+    assert_eq!(log.lock().unwrap().len(), 0);
+}
+
+#[test]
+fn test_wooting_apply_scene_reset_all_and_qmk_probe_cache() {
+    use r_rgb::backends::{
+        qmk_via, wooting, BackendKind, Capabilities, DiscoveredDevice, RgbBackend,
+    };
+    use r_rgb::{build_scene, settings::Settings, RgbFrame};
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    // Wooting apply_scene(disabled) emits CMD_RESET_ALL
+    struct MockWooting(Arc<Mutex<Vec<[u8; wooting::WOOTING_FEATURE_LEN]>>>);
+    impl wooting::WootingWriter for MockWooting {
+        fn send_feature(
+            &mut self,
+            report: &mut [u8; wooting::WOOTING_FEATURE_LEN],
+        ) -> std::io::Result<()> {
+            self.0.lock().unwrap().push(*report);
+            Ok(())
+        }
+    }
+    let wlog = Arc::new(Mutex::new(Vec::new()));
+    let wdev = DiscoveredDevice {
+        backend: BackendKind::Wooting,
+        path: PathBuf::from("/dev/null"),
+        vendor_id: 0x31E3,
+        product_id: 0x1300,
+        name: "Mock Analog 60%".into(),
+        capabilities: Capabilities {
+            color: true,
+            per_key: true,
+            direct_frames: true,
+            zones: 1,
+            ..Default::default()
+        },
+        writable: true,
+        meta: "5x14".into(),
+        device_id: "usb:31e3:1300:mock".into(),
+    };
+    let mut wb = wooting::WootingBackend::with_writer(wdev, Box::new(MockWooting(wlog.clone())));
+    let off = Settings {
+        enabled: false,
+        ..Default::default()
+    };
+    wb.apply_scene(&build_scene(&off), &off).unwrap();
+    assert!(wlog
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|r| *r == wooting::reset_all_report()));
+
+    // QMK/VIA probe_protocol + dirty-diff frame cache
+    struct MockQmk(Arc<Mutex<Vec<[u8; qmk_via::VIA_REPORT_LEN]>>>);
+    impl qmk_via::QmkViaWriter for MockQmk {
+        fn send_packet(&mut self, pkt: &[u8; qmk_via::VIA_REPORT_LEN]) -> std::io::Result<()> {
+            self.0.lock().unwrap().push(*pkt);
+            Ok(())
+        }
+        fn probe_protocol(&mut self) -> Option<qmk_via::QmkProtocolInfo> {
+            Some(qmk_via::QmkProtocolInfo {
+                via_version: 0x000C,
+                is_vial: true,
+                vial_rgb: true,
+            })
+        }
+    }
+    let qlog = Arc::new(Mutex::new(Vec::new()));
+    let qdev = DiscoveredDevice {
+        backend: BackendKind::QmkVia,
+        path: PathBuf::from("/dev/null"),
+        vendor_id: 0xFEED,
+        product_id: 0x1234,
+        name: "Mock VIA".into(),
+        capabilities: Capabilities {
+            color: true,
+            hardware_effects: true,
+            zones: 1,
+            ..Default::default()
+        },
+        writable: true,
+        meta: String::new(),
+        device_id: "usb:feed:1234:mock".into(),
+    };
+    let mut qb = qmk_via::QmkViaBackend::with_writer(qdev, Box::new(MockQmk(qlog.clone())));
+    assert_eq!(qb.protocol_info().unwrap().via_version, 0x000C);
+    assert!(qb.protocol_info().unwrap().vial_rgb);
+
+    let f = RgbFrame::solid((255, 0, 0));
+    qb.apply_frame(&f).unwrap();
+    let first_count = qlog.lock().unwrap().len();
+    assert!(first_count >= 2);
+    qb.apply_frame(&f).unwrap();
+    assert_eq!(qlog.lock().unwrap().len(), first_count); // dirty-diff skipped duplicate write
+}
+
+#[test]
+fn test_openrgb_modes_and_matrix_map_parsing() {
+    use r_rgb::backends::openrgb_sdk::{encode_update_mode, parse_controller_data};
+
+    fn push_str(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(&((s.len() + 1) as u16).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+        buf.push(0);
+    }
+
+    let mut data = Vec::new();
+    data.extend_from_slice(&0u32.to_le_bytes()); // total_size placeholder
+    data.extend_from_slice(&5i32.to_le_bytes()); // device_type = Keyboard (5)
+    push_str(&mut data, "Matrix Test KB");
+    push_str(&mut data, "Generic"); // vendor (proto v1+)
+    push_str(&mut data, "Desc");
+    push_str(&mut data, "1.0");
+    push_str(&mut data, "0001");
+    push_str(&mut data, "HID:test");
+
+    // 1 mode: Static
+    data.extend_from_slice(&1u16.to_le_bytes());
+    data.extend_from_slice(&0i32.to_le_bytes()); // active_mode
+    push_str(&mut data, "Static");
+    data.extend_from_slice(&1i32.to_le_bytes()); // value
+    data.extend_from_slice(&(1u32 << 5).to_le_bytes()); // MODE_FLAG_HAS_MODE_SPECIFIC_COLOR
+    data.extend_from_slice(&0u32.to_le_bytes()); // speed_min
+    data.extend_from_slice(&10u32.to_le_bytes()); // speed_max
+    data.extend_from_slice(&0u32.to_le_bytes()); // brightness_min (v3)
+    data.extend_from_slice(&100u32.to_le_bytes()); // brightness_max (v3)
+    data.extend_from_slice(&1u32.to_le_bytes()); // colors_min
+    data.extend_from_slice(&1u32.to_le_bytes()); // colors_max
+    data.extend_from_slice(&5u32.to_le_bytes()); // speed
+    data.extend_from_slice(&80u32.to_le_bytes()); // brightness (v3)
+    data.extend_from_slice(&0u32.to_le_bytes()); // direction
+    data.extend_from_slice(&2u32.to_le_bytes()); // color_mode = MODE_COLORS_MODE_SPECIFIC
+    data.extend_from_slice(&1u16.to_le_bytes()); // num_colors
+    data.extend_from_slice(&[255, 0, 0, 0]);
+
+    // 1 zone with 2x2 matrix_map
+    data.extend_from_slice(&1u16.to_le_bytes());
+    push_str(&mut data, "Keyboard");
+    data.extend_from_slice(&2i32.to_le_bytes()); // ZONE_TYPE_MATRIX
+    data.extend_from_slice(&4u32.to_le_bytes());
+    data.extend_from_slice(&4u32.to_le_bytes());
+    data.extend_from_slice(&4u32.to_le_bytes());
+    let matrix_bytes_len = (2 + 4) * 4u16;
+    data.extend_from_slice(&matrix_bytes_len.to_le_bytes());
+    data.extend_from_slice(&2u32.to_le_bytes()); // h
+    data.extend_from_slice(&2u32.to_le_bytes()); // w
+    for idx in [0u32, 1, 2, 3] {
+        data.extend_from_slice(&idx.to_le_bytes());
+    }
+
+    // 4 LEDs
+    data.extend_from_slice(&4u16.to_le_bytes());
+    let total = data.len() as u32;
+    data[0..4].copy_from_slice(&total.to_le_bytes());
+
+    let parsed = parse_controller_data(&data, 3).expect("parse controller with matrix_map");
+    assert_eq!(parsed.modes.len(), 1);
+    assert_eq!(parsed.modes[0].name, "Static");
+    assert_eq!(parsed.led_coords.len(), 4);
+    assert_eq!(parsed.led_coords[0], Some((0.0, 0.0)));
+    assert_eq!(parsed.led_coords[3], Some((1.0, 1.0)));
+
+    let mode_payload = encode_update_mode(&parsed.modes[0], 3, 0.5, 0.75, "right", (12, 34, 56));
+    assert!(!mode_payload.is_empty());
+}
+
+#[test]
+fn test_audio_1024_fft_modes_and_rgb_frame_sample_2d() {
+    use r_rgb::audio::{
+        build_audio_frame_for_mode_into, compute_spectrum_bands_1024, SAMPLE_RATE, WINDOW_FFT_SIZE,
+    };
+    use r_rgb::RgbFrame;
+
+    // 1024-sample FFT distinguishes low bass (100 Hz) vs high treble (4000 Hz)
+    let mut bass = [0.0f32; WINDOW_FFT_SIZE];
+    let mut treble = [0.0f32; WINDOW_FFT_SIZE];
+    for (i, (b_s, t_s)) in bass.iter_mut().zip(treble.iter_mut()).enumerate() {
+        let t = i as f32 / SAMPLE_RATE;
+        *b_s = (2.0 * std::f32::consts::PI * 100.0 * t).sin();
+        *t_s = (2.0 * std::f32::consts::PI * 4000.0 * t).sin();
+    }
+    let bass_bands = compute_spectrum_bands_1024(&bass);
+    let treble_bands = compute_spectrum_bands_1024(&treble);
+    let bass_low: f32 = bass_bands[..4].iter().sum();
+    let bass_high: f32 = bass_bands[12..].iter().sum();
+    let treble_low: f32 = treble_bands[..4].iter().sum();
+    let treble_high: f32 = treble_bands[12..].iter().sum();
+    assert!(bass_low > bass_high * 2.0);
+    assert!(treble_high > treble_low * 2.0);
+
+    // All 4 audio modes populate grid_2d; 0.0 brightness stays dark
+    let mut frame = RgbFrame::default();
+    for mode in ["spectrum", "pulse", "wave", "vu"] {
+        build_audio_frame_for_mode_into(
+            &bass_bands,
+            1.0,
+            mode,
+            (0, 200, 255),
+            (255, 255, 255),
+            &mut frame,
+        );
+        assert!(
+            frame.grid_2d.iter().flatten().any(|&c| c != (0, 0, 0)),
+            "audio mode '{}' should light grid_2d",
+            mode
+        );
+        build_audio_frame_for_mode_into(
+            &bass_bands,
+            0.0,
+            mode,
+            (0, 200, 255),
+            (255, 255, 255),
+            &mut frame,
+        );
+        assert_eq!(
+            frame.average,
+            (0, 0, 0),
+            "mode '{}' must be dark at 0%",
+            mode
+        );
+    }
+
+    // sample_2d uses grid_2d when set, falls back to sample_normalized(nx) when grid_2d is black
+    let mut manual = RgbFrame {
+        average: (42, 84, 126),
+        zones_3: [(10, 20, 30), (42, 84, 126), (70, 80, 90)],
+        ..Default::default()
+    };
+    assert_eq!(manual.sample_2d(0.5, 0.5), manual.sample_normalized(0.5));
+    manual.grid_2d[0][0] = (200, 10, 20);
+    assert_eq!(manual.sample_2d(0.0, 0.0), (200, 10, 20));
+}
+
+#[test]
+fn test_per_device_klc_state_paths_and_device_info() {
+    use r_rgb::backends::{
+        steelseries_klc, sysfs_leds, BackendKind, Capabilities, DiscoveredDevice,
+    };
+    use r_rgb::device::DeviceInfo;
+    use std::path::Path;
+
+    let p1 = steelseries_klc::runtime_klc_state_path_for(Path::new("/dev/hidraw0"));
+    let p2 = steelseries_klc::runtime_klc_state_path_for(Path::new("/dev/hidraw1"));
+    if let (Some(a), Some(b)) = (p1, p2) {
+        assert_ne!(a, b);
+    }
+
+    let d = DiscoveredDevice {
+        backend: BackendKind::SysfsLed,
+        path: Path::new("/sys/class/leds/mock").to_path_buf(),
+        vendor_id: 0,
+        product_id: 0,
+        name: "Mock LED".into(),
+        capabilities: Capabilities::default(),
+        writable: false,
+        meta: String::new(),
+        device_id: "sysfs:mock".into(),
+    };
+    let info = DeviceInfo::from(d);
+    assert_eq!(info.device_id, "sysfs:mock");
+
+    // sysfs_leds::discover() must run safely without panicking
+    let _ = sysfs_leds::discover();
 }

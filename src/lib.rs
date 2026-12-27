@@ -8,6 +8,7 @@ pub mod hotkeys;
 pub mod ipc;
 pub mod layout;
 pub mod protocol;
+pub mod registry;
 pub mod settings;
 
 pub use backends::{BackendKind, BackendManager, Capabilities, DiscoveredDevice, RgbBackend};

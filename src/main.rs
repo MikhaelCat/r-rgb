@@ -1,20 +1,24 @@
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::{generate, Shell};
 use std::fs;
-use std::os::unix::io::RawFd;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::io::{AsRawFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use r_rgb::backends::{discover_all, match_hid_backend, openrgb_sdk, scan_hidraw, BackendManager};
-use r_rgb::effects::{build_scene, RgbFrame, Simulator, EFFECTS};
+use r_rgb::backends::{
+    discover_all, match_hid_backend, openrgb_sdk, scan_hidraw, BackendManager, DiscoveredDevice,
+};
+use r_rgb::effects::{RgbFrame, Simulator, EFFECTS};
 use r_rgb::hotkeys::{apply_brightness_action, HotkeyWatcher};
 use r_rgb::ipc::{self, IpcCommand, IpcServer};
 use r_rgb::settings::{
     self, default_config_path, default_profiles_path, format_color, load_app_data, parse_color,
-    save_app_data, Settings, DIRECTIONS,
+    save_app_data, DeviceOverride, Settings, DIRECTIONS,
 };
 use r_rgb::BackendKind;
 
@@ -41,8 +45,40 @@ struct Cli {
     #[arg(long, global = true)]
     backend: Option<String>,
 
+    /// Target a specific device ID or path (e.g. usb:1038:1122:1-7 or /dev/hidraw0)
+    #[arg(long, global = true)]
+    device: Option<String>,
+
     #[command(subcommand)]
     command: Option<Commands>,
+}
+
+#[derive(Subcommand, Debug)]
+enum DeviceCmd {
+    /// List discovered devices with deterministic IDs, statuses, and overrides
+    List,
+    /// Enable a device by ID or path
+    Enable {
+        id: String,
+        /// Save settings even if no device is currently connected
+        #[arg(long)]
+        save_only: bool,
+    },
+    /// Disable a device by ID or path
+    Disable {
+        id: String,
+        /// Save settings even if no device is currently connected
+        #[arg(long)]
+        save_only: bool,
+    },
+    /// Set per-device brightness scale (0-100 or 'reset')
+    Brightness {
+        id: String,
+        value: String,
+        /// Save settings even if no device is currently connected
+        #[arg(long)]
+        save_only: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -110,6 +146,11 @@ enum Commands {
     Profile {
         #[command(subcommand)]
         action: ProfileCmd,
+    },
+    /// Inspect, enable/disable, or scale brightness for individual devices
+    Device {
+        #[command(subcommand)]
+        action: DeviceCmd,
     },
     /// Generate shell auto-completions (bash, zsh, fish, elvish, powershell)
     Completions {
@@ -323,9 +364,81 @@ fn describe(s: &Settings) {
     println!("Lighting: {}", parts.join(", "));
 }
 
+fn matches_device_filter(d: &DiscoveredDevice, filter: &str) -> bool {
+    let f = filter.trim();
+    if f.is_empty() {
+        return true;
+    }
+    let path_str = d.path.to_string_lossy();
+    d.device_id == f || path_str == f || d.device_id.starts_with(f) || d.device_id.contains(f)
+}
+
+fn discover_filtered(settings: &Settings, device_filter: Option<&str>) -> Vec<DiscoveredDevice> {
+    let devs = discover_all(settings);
+    match device_filter.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(f) => devs
+            .into_iter()
+            .filter(|d| matches_device_filter(d, f))
+            .collect(),
+        None => devs,
+    }
+}
+
+fn resolve_device_id(id_or_path: &str, settings: &Settings) -> String {
+    let needle = id_or_path.trim();
+    let devs = discover_all(settings);
+    if let Some(exact) = devs
+        .iter()
+        .find(|d| d.device_id == needle || d.path.to_string_lossy() == needle)
+    {
+        return exact.device_id.clone();
+    }
+    if let Some(prefix) = devs.iter().find(|d| d.device_id.starts_with(needle)) {
+        return prefix.device_id.clone();
+    }
+    if let Some(sub) = devs.iter().find(|d| d.device_id.contains(needle)) {
+        return sub.device_id.clone();
+    }
+    needle.to_string()
+}
+
+fn print_device_diagnostics(settings: &Settings, device_filter: Option<&str>) {
+    match BackendManager::load_all_with_device(settings, device_filter) {
+        Ok(mgr) => {
+            let statuses = mgr.last_statuses();
+            if statuses.iter().any(|s| !s.ok || s.error.is_some()) {
+                println!("Device status details:");
+                for st in statuses {
+                    let tag = if !st.ok {
+                        "ERR"
+                    } else if st.error.is_some() {
+                        "INFO"
+                    } else {
+                        "OK"
+                    };
+                    if let Some(ref err) = st.error {
+                        println!(
+                            "  [{}] {} ({}) [{}]: {}",
+                            tag, st.name, st.backend, st.device_id, err
+                        );
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            if let Some(f) = device_filter {
+                eprintln!("Device check ({}): {}", f, e);
+            } else {
+                eprintln!("Device check: {}", e);
+            }
+        }
+    }
+}
+
 fn apply_settings_scoped_cli(
     prev: Option<&Settings>,
     next: &Settings,
+    device_filter: Option<&str>,
     force: bool,
     quiet: bool,
     wait_secs: u64,
@@ -334,7 +447,7 @@ fn apply_settings_scoped_cli(
     let max_wait = Duration::from_secs(wait_secs);
 
     loop {
-        match BackendManager::load_all(next) {
+        match BackendManager::load_all_with_device(next, device_filter) {
             Ok(mut manager) => {
                 manager.apply_settings_scoped(prev, next, force)?;
                 if !quiet {
@@ -352,11 +465,11 @@ fn apply_settings_scoped_cli(
     }
 }
 
-fn can_skip_klc_standalone(prev: &Settings, next: &Settings) -> bool {
+fn can_skip_klc_standalone(prev: &Settings, next: &Settings, device_filter: Option<&str>) -> bool {
     if !prev.kbd_effective_eq(next) {
         return false;
     }
-    let klc_devs: Vec<_> = discover_all(next)
+    let klc_devs: Vec<_> = discover_filtered(next, device_filter)
         .into_iter()
         .filter(|d| d.backend == BackendKind::SteelSeriesKlc)
         .collect();
@@ -373,30 +486,39 @@ fn apply_settings_via_daemon_or_direct(
     prev: Option<&Settings>,
     next: &Settings,
     config_path: &Path,
+    device_filter: Option<&str>,
     force: bool,
     save_on_direct: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if ipc::is_daemon_active() {
+    let has_device_filter = device_filter.map(str::trim).is_some_and(|s| !s.is_empty());
+
+    if !has_device_filter {
         let existed = config_path.exists();
         if save_on_direct {
             settings::save(next, config_path)?;
         }
-        let res = if force {
-            ipc::notify_apply_force()
+        // Single-roundtrip IPC without separate PING pre-check
+        let ipc_res = if save_on_direct || next.backend.is_none() {
+            if force {
+                ipc::try_notify_apply_force()
+            } else {
+                ipc::try_notify_apply()
+            }
         } else {
-            ipc::notify_apply()
+            ipc::try_notify_apply_transient(next)
         };
-        if res.is_ok() {
+        if ipc_res.is_ok() {
             describe(next);
             return Ok(());
         }
-        // Daemon IPC failed — fall back to direct apply, restoring previous config if direct apply also fails.
+
+        // Daemon absent or returned error — fall back to direct apply, restoring previous config if direct apply also fails.
         let eff_prev = if force {
             None
         } else {
-            prev.filter(|p| can_skip_klc_standalone(p, next))
+            prev.filter(|p| can_skip_klc_standalone(p, next, None))
         };
-        match apply_settings_scoped_cli(eff_prev, next, force, false, 0) {
+        match apply_settings_scoped_cli(eff_prev, next, None, force, false, 0) {
             Ok(()) => return Ok(()),
             Err(e) => {
                 if save_on_direct {
@@ -412,9 +534,9 @@ fn apply_settings_via_daemon_or_direct(
     let eff_prev = if force {
         None
     } else {
-        prev.filter(|p| can_skip_klc_standalone(p, next))
+        prev.filter(|p| can_skip_klc_standalone(p, next, device_filter))
     };
-    apply_settings_scoped_cli(eff_prev, next, force, false, 0)?;
+    apply_settings_scoped_cli(eff_prev, next, device_filter, force, false, 0)?;
     if save_on_direct {
         let _ = settings::save(next, config_path);
     }
@@ -439,29 +561,37 @@ fn has_executable(name: &str) -> bool {
     false
 }
 
-fn run_check(settings: &Settings) {
+fn run_check(settings: &Settings, device_filter: Option<&str>) {
     println!(
         "=== rrgb v{} Hardware Diagnostics ===",
         env!("CARGO_PKG_VERSION")
     );
-    let devs = discover_all(settings);
+    let devs = discover_filtered(settings, device_filter);
     if devs.is_empty() {
         println!("[!] No active RGB keyboards or backlights matched.");
     } else {
         println!("[+] Matched {} RGB controller(s):", devs.len());
         for d in &devs {
             let perm = if d.writable { "rw" } else { "NO WRITE PERM" };
+            let enabled = if settings.is_device_enabled(&d.device_id) {
+                "enabled"
+            } else {
+                "disabled"
+            };
             println!(
-                "    -> [{}] {} | {:04x}:{:04x} | {} | {} | {}",
+                "    -> [{}] {} | id={} | {:04x}:{:04x} | {} | {} | {} | {}",
                 d.backend,
                 d.name,
+                d.device_id,
                 d.vendor_id,
                 d.product_id,
                 d.capabilities.summary(),
+                enabled,
                 perm,
                 d.path.display()
             );
         }
+        print_device_diagnostics(settings, device_filter);
     }
 
     println!("\n=== System HID Devices (/dev/hidraw*) ===");
@@ -620,7 +750,7 @@ fn run_preview(
         libc::signal(libc::SIGTERM, handle_signal as *const () as usize);
     }
 
-    let sim = Simulator::new(build_scene(&s));
+    let sim = Simulator::from_settings(&s);
     let start = Instant::now();
     let max_dur = if seconds > 0 {
         Some(Duration::from_secs(seconds))
@@ -859,6 +989,286 @@ impl Drop for UeventWatcher {
     }
 }
 
+fn dbus_align(buf: &mut Vec<u8>, align: usize) {
+    while !buf.len().is_multiple_of(align) {
+        buf.push(0);
+    }
+}
+
+fn dbus_push_header_str_field(fields: &mut Vec<u8>, code: u8, sig: u8, value: &str) {
+    dbus_align(fields, 8);
+    fields.push(code);
+    fields.push(1); // signature length
+    fields.push(sig);
+    fields.push(0);
+    if sig == b'g' {
+        fields.push(value.len() as u8);
+        fields.extend_from_slice(value.as_bytes());
+        fields.push(0);
+    } else {
+        dbus_align(fields, 4);
+        fields.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        fields.extend_from_slice(value.as_bytes());
+        fields.push(0);
+    }
+}
+
+fn dbus_build_method_call(serial: u32, member: &str, arg_str: Option<&str>) -> Vec<u8> {
+    let mut body = Vec::new();
+    if let Some(arg) = arg_str {
+        body.extend_from_slice(&(arg.len() as u32).to_le_bytes());
+        body.extend_from_slice(arg.as_bytes());
+        body.push(0);
+    }
+
+    let mut fields = Vec::new();
+    dbus_push_header_str_field(&mut fields, 1, b'o', "/org/freedesktop/DBus");
+    dbus_push_header_str_field(&mut fields, 2, b's', "org.freedesktop.DBus");
+    dbus_push_header_str_field(&mut fields, 3, b's', member);
+    dbus_push_header_str_field(&mut fields, 6, b's', "org.freedesktop.DBus");
+    if arg_str.is_some() {
+        dbus_push_header_str_field(&mut fields, 8, b'g', "s");
+    }
+
+    let mut msg = Vec::with_capacity(16 + fields.len() + 8 + body.len());
+    msg.push(b'l'); // little-endian
+    msg.push(1); // METHOD_CALL
+    msg.push(0); // flags
+    msg.push(1); // protocol version
+    msg.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    msg.extend_from_slice(&serial.to_le_bytes());
+    msg.extend_from_slice(&(fields.len() as u32).to_le_bytes());
+    msg.extend_from_slice(&fields);
+    dbus_align(&mut msg, 8);
+    msg.extend_from_slice(&body);
+    msg
+}
+
+fn dbus_read_u32(slice: &[u8], little_endian: bool) -> u32 {
+    let bytes = [slice[0], slice[1], slice[2], slice[3]];
+    if little_endian {
+        u32::from_le_bytes(bytes)
+    } else {
+        u32::from_be_bytes(bytes)
+    }
+}
+
+fn parse_dbus_prepare_for_sleep_resume(buf: &mut Vec<u8>) -> Result<bool, ()> {
+    let mut resumed = false;
+    loop {
+        if buf.len() < 16 {
+            break;
+        }
+        let little_endian = match buf[0] {
+            b'l' => true,
+            b'B' => false,
+            _ => return Err(()),
+        };
+        let msg_type = buf[1];
+        let body_len = dbus_read_u32(&buf[4..8], little_endian) as usize;
+        let fields_len = dbus_read_u32(&buf[12..16], little_endian) as usize;
+        if fields_len > 65536 || body_len > 1_048_576 {
+            return Err(());
+        }
+        let header_end = 16usize.saturating_add(fields_len);
+        let body_start = (header_end + 7) & !7;
+        let total_len = body_start.saturating_add(body_len);
+        if buf.len() < total_len {
+            break;
+        }
+
+        if msg_type == 4 {
+            let mut iface: Option<&str> = None;
+            let mut member: Option<&str> = None;
+            let mut pos = 16usize;
+            while pos < header_end {
+                pos = (pos + 7) & !7;
+                if pos + 2 > header_end {
+                    break;
+                }
+                let code = buf[pos];
+                let sig_len = buf[pos + 1] as usize;
+                pos += 2;
+                if pos + sig_len + 1 > header_end {
+                    break;
+                }
+                let sig = &buf[pos..pos + sig_len];
+                pos += sig_len + 1;
+
+                match sig {
+                    b"o" | b"s" => {
+                        pos = (pos + 3) & !3;
+                        if pos + 4 > header_end {
+                            break;
+                        }
+                        let slen = dbus_read_u32(&buf[pos..pos + 4], little_endian) as usize;
+                        pos += 4;
+                        if pos + slen + 1 > header_end {
+                            break;
+                        }
+                        let text = std::str::from_utf8(&buf[pos..pos + slen]).ok();
+                        if code == 2 {
+                            iface = text;
+                        } else if code == 3 {
+                            member = text;
+                        }
+                        pos += slen + 1;
+                    }
+                    b"g" => {
+                        if pos >= header_end {
+                            break;
+                        }
+                        let glen = buf[pos] as usize;
+                        pos += 1;
+                        if pos + glen + 1 > header_end {
+                            break;
+                        }
+                        pos += glen + 1;
+                    }
+                    b"u" | b"i" | b"b" => {
+                        pos = (pos + 3) & !3;
+                        pos += 4;
+                    }
+                    b"y" => pos += 1,
+                    b"n" | b"q" => {
+                        pos = (pos + 1) & !1;
+                        pos += 2;
+                    }
+                    b"x" | b"t" | b"d" => {
+                        pos = (pos + 7) & !7;
+                        pos += 8;
+                    }
+                    _ => break,
+                }
+            }
+
+            if iface == Some("org.freedesktop.login1.Manager")
+                && member == Some("PrepareForSleep")
+                && body_len >= 4
+            {
+                let going_to_sleep =
+                    dbus_read_u32(&buf[body_start..body_start + 4], little_endian) != 0;
+                if !going_to_sleep {
+                    resumed = true;
+                }
+            }
+        }
+
+        buf.drain(..total_len);
+    }
+    Ok(resumed)
+}
+
+struct Login1SleepWatcher {
+    stream: UnixStream,
+    buf: Vec<u8>,
+    closed: bool,
+}
+
+impl Login1SleepWatcher {
+    /// Connect to the system D-Bus socket and subscribe to `PrepareForSleep` signals.
+    /// Non-fatal (`None`) if `/run/dbus/system_bus_socket` is absent or SASL auth fails.
+    fn open() -> Option<Self> {
+        let sock_path = Path::new("/run/dbus/system_bus_socket");
+        if !sock_path.exists() {
+            return None;
+        }
+        let mut stream = UnixStream::connect(sock_path).ok()?;
+        // SAFETY: `stream` owns a valid open socket descriptor.
+        unsafe {
+            let flags = libc::fcntl(stream.as_raw_fd(), libc::F_GETFD);
+            if flags >= 0 {
+                let _ = libc::fcntl(stream.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
+
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        let uid_str = uid.to_string();
+        let mut hex_uid = String::with_capacity(uid_str.len() * 2);
+        for b in uid_str.as_bytes() {
+            use std::fmt::Write;
+            let _ = write!(hex_uid, "{:02x}", b);
+        }
+
+        let auth_cmd = format!("\0AUTH EXTERNAL {}\r\n", hex_uid);
+        stream.write_all(auth_cmd.as_bytes()).ok()?;
+
+        let mut reader = BufReader::new(stream.try_clone().ok()?);
+        let mut line = String::new();
+        reader.read_line(&mut line).ok()?;
+        if !line.starts_with("OK ") {
+            return None;
+        }
+
+        stream.write_all(b"BEGIN\r\n").ok()?;
+        let hello = dbus_build_method_call(1, "Hello", None);
+        stream.write_all(&hello).ok()?;
+        let add_match = dbus_build_method_call(
+            2,
+            "AddMatch",
+            Some(
+                "type='signal',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'",
+            ),
+        );
+        stream.write_all(&add_match).ok()?;
+        drop(reader);
+
+        stream.set_nonblocking(true).ok()?;
+        Some(Self {
+            stream,
+            buf: Vec::with_capacity(4096),
+            closed: false,
+        })
+    }
+
+    fn fd(&self) -> RawFd {
+        self.stream.as_raw_fd()
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    fn drain_resume_events(&mut self) -> bool {
+        if self.closed {
+            return false;
+        }
+        let mut tmp = [0u8; 4096];
+        loop {
+            match self.stream.read(&mut tmp) {
+                Ok(0) => {
+                    self.closed = true;
+                    break;
+                }
+                Ok(n) => {
+                    if self.buf.len() + n > 131_072 {
+                        self.buf.clear();
+                        self.closed = true;
+                        return false;
+                    }
+                    self.buf.extend_from_slice(&tmp[..n]);
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    self.closed = true;
+                    break;
+                }
+            }
+        }
+        match parse_dbus_prepare_for_sleep_resume(&mut self.buf) {
+            Ok(resumed) => resumed,
+            Err(()) => {
+                self.closed = true;
+                false
+            }
+        }
+    }
+}
+
 fn has_non_alc_streaming_backend(mgr: &BackendManager) -> bool {
     mgr.devices().iter().any(|d| {
         d.backend != BackendKind::SteelSeriesAlc
@@ -880,10 +1290,15 @@ struct DaemonHw {
     non_alc_streaming: bool,
     reusable_frame: RgbFrame,
     next_frame_at: Instant,
+    device_filter: Option<String>,
+    last_disabled_devices: Vec<String>,
+    last_backend: Option<String>,
+    last_openrgb_host: String,
+    last_include_all_openrgb: bool,
 }
 
 impl DaemonHw {
-    fn new(now: Instant) -> Self {
+    fn new(now: Instant, device_filter: Option<String>) -> Self {
         Self {
             backoff_idx: 0,
             next_reconnect_at: now,
@@ -894,6 +1309,11 @@ impl DaemonHw {
             non_alc_streaming: false,
             reusable_frame: RgbFrame::solid((0, 0, 0)),
             next_frame_at: now,
+            device_filter,
+            last_disabled_devices: Vec::new(),
+            last_backend: None,
+            last_openrgb_host: String::new(),
+            last_include_all_openrgb: false,
         }
     }
 
@@ -909,11 +1329,31 @@ impl DaemonHw {
     }
 
     fn sync_hardware(&mut self, effective: &Settings, force: bool) -> Result<(), String> {
+        let mut sorted_disabled = effective.disabled_devices.clone();
+        sorted_disabled.sort();
+        sorted_disabled.dedup();
+
+        let topology_changed = self.manager.is_some()
+            && (sorted_disabled != self.last_disabled_devices
+                || effective.backend != self.last_backend
+                || effective.openrgb_host != self.last_openrgb_host
+                || effective.include_all_openrgb != self.last_include_all_openrgb);
+        if topology_changed {
+            self.manager = None;
+            self.last_applied = None;
+        }
+
+        let eff_force = force || topology_changed;
+
         if self.manager.is_none() {
-            match BackendManager::load_all(effective) {
+            match BackendManager::load_all_with_device(effective, self.device_filter.as_deref()) {
                 Ok(mgr) => {
                     self.manager = Some(mgr);
                     self.backoff_idx = 0;
+                    self.last_disabled_devices = sorted_disabled;
+                    self.last_backend = effective.backend.clone();
+                    self.last_openrgb_host = effective.openrgb_host.clone();
+                    self.last_include_all_openrgb = effective.include_all_openrgb;
                 }
                 Err(e) => {
                     self.mark_disconnected();
@@ -923,17 +1363,18 @@ impl DaemonHw {
         }
 
         if let Some(ref mut mgr) = self.manager {
-            if !force && self.last_applied.as_ref() == Some(effective) {
+            if !eff_force && self.last_applied.as_ref() == Some(effective) {
                 return Ok(());
             }
-            match mgr.apply_settings_scoped_daemon(self.last_applied.as_ref(), effective, force) {
+            match mgr.apply_settings_scoped_daemon(self.last_applied.as_ref(), effective, eff_force)
+            {
                 Ok(()) => {
                     self.last_applied = Some(effective.clone());
                     self.needs_stream = mgr.needs_streaming(effective);
                     self.non_alc_streaming =
                         self.needs_stream && has_non_alc_streaming_backend(mgr);
                     self.sim = if self.needs_stream {
-                        Some(Simulator::new(build_scene(effective)))
+                        Some(Simulator::from_settings(effective))
                     } else {
                         None
                     };
@@ -978,9 +1419,31 @@ impl DaemonHw {
     }
 }
 
+#[derive(Default)]
+struct PendingSync {
+    reload_disk: bool,
+    clear_transient: bool,
+    transient: Option<Settings>,
+    force: bool,
+    rescan_hotkeys: bool,
+    sync_needed: bool,
+}
+
+impl PendingSync {
+    fn has_work(&self) -> bool {
+        self.reload_disk
+            || self.clear_transient
+            || self.transient.is_some()
+            || self.force
+            || self.rescan_hotkeys
+            || self.sync_needed
+    }
+}
+
 fn run_daemon(
     fps_override: Option<u32>,
     backend_filter: Option<String>,
+    device_filter: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Acquire advisory daemon lock BEFORE unlinking/binding IPC socket so a duplicate daemon cannot hijack it.
     let _daemon_lock = r_rgb::backends::try_acquire_daemon_lock().ok_or_else(|| {
@@ -999,7 +1462,9 @@ fn run_daemon(
     let mut ipc_server = IpcServer::bind_default()?;
     let mut hotkeys = HotkeyWatcher::open_all();
     let uevent = UeventWatcher::open();
+    let mut sleep_watcher = Login1SleepWatcher::open();
     let mut hotplug_deadline: Option<Instant> = None;
+    let mut resume_deadline: Option<Instant> = None;
     let sig_pipe = SignalPipe::new()?;
 
     DAEMON_RUNNING.store(true, Ordering::SeqCst);
@@ -1015,13 +1480,14 @@ fn run_daemon(
     }
     let mut transient_override: Option<Settings> = None;
     let start = Instant::now();
-    let mut hw = DaemonHw::new(start);
+    let mut hw = DaemonHw::new(start, device_filter);
     let mut paused_prev = false;
-    let mut pollfds: Vec<libc::pollfd> = Vec::with_capacity(16 + hotkeys.device_count());
+    let mut pollfds: Vec<libc::pollfd> = Vec::with_capacity(20 + hotkeys.device_count());
 
     println!(
-        "rrgb daemon started (hotkey sync: {} input device(s), event-driven IPC + inotify, 0% idle on hardware-offloaded setups).",
-        hotkeys.device_count()
+        "rrgb daemon started (hotkey sync: {} input device(s), event-driven IPC + inotify{}, 0% idle on hardware-offloaded setups).",
+        hotkeys.device_count(),
+        if sleep_watcher.is_some() { " + sleep/resume" } else { "" }
     );
 
     // Initial startup sync
@@ -1068,15 +1534,15 @@ fn run_daemon(
                 .as_millis()
                 .clamp(100, 15000) as i32
         };
-        if let Some(deadline) = hotplug_deadline {
-            let hp_ms = deadline
+        for deadline in [hotplug_deadline, resume_deadline].into_iter().flatten() {
+            let dl_ms = deadline
                 .saturating_duration_since(Instant::now())
                 .as_millis()
                 .clamp(1, 1000) as i32;
             timeout_ms = if timeout_ms < 0 {
-                hp_ms
+                dl_ms
             } else {
-                timeout_ms.min(hp_ms)
+                timeout_ms.min(dl_ms)
             };
         }
 
@@ -1100,6 +1566,15 @@ fn run_daemon(
             let idx = pollfds.len();
             pollfds.push(libc::pollfd {
                 fd: u.fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            idx
+        });
+        let sleep_idx = sleep_watcher.as_ref().map(|sw| {
+            let idx = pollfds.len();
+            pollfds.push(libc::pollfd {
+                fd: sw.fd(),
                 events: libc::POLLIN,
                 revents: 0,
             });
@@ -1129,6 +1604,13 @@ fn run_daemon(
                 let _ = hw.sync_hardware(&effective, true);
             }
         }
+        if let Some(deadline) = resume_deadline {
+            if Instant::now() >= deadline {
+                resume_deadline = None;
+                let effective = transient_override.as_ref().unwrap_or(&current).clone();
+                let _ = hw.sync_hardware(&effective, true);
+            }
+        }
         if ready == 0 {
             continue;
         }
@@ -1139,49 +1621,75 @@ fn run_daemon(
             }
         }
 
+        if let (Some(sw), Some(idx)) = (&mut sleep_watcher, sleep_idx) {
+            let rev = pollfds[idx].revents;
+            if (rev & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                sleep_watcher = None;
+            } else if (rev & libc::POLLIN) != 0 {
+                if sw.drain_resume_events() {
+                    resume_deadline = Some(Instant::now() + Duration::from_millis(300));
+                }
+                if sw.is_closed() {
+                    sleep_watcher = None;
+                }
+            }
+        }
+
         if (pollfds[0].revents & libc::POLLIN) != 0 {
             sig_pipe.drain();
             break;
         }
 
-        let mut reload_from_disk = false;
+        let mut pending = PendingSync::default();
         if (pollfds[1].revents & libc::POLLIN) != 0 && inotify.drain_settings_changed() {
-            reload_from_disk = true;
+            pending.reload_disk = true;
+            pending.clear_transient = true;
         }
 
         if (pollfds[2].revents & libc::POLLIN) != 0 {
             ipc_server.accept_pending();
         }
 
+        // Validate/acknowledge IPC commands immediately without blocking on HID/TCP writes.
         if clients_end > clients_start {
             ipc_server.process_clients(&pollfds[clients_start..clients_end], |cmd| match cmd {
-                IpcCommand::Ping => Ok(None),
-                IpcCommand::HoldPause => Ok(None),
+                IpcCommand::Ping | IpcCommand::HoldPause => Ok(None),
                 IpcCommand::Apply => {
-                    transient_override = None;
-                    reload_from_disk = false;
-                    current = settings::load(&config_path);
-                    if backend_filter.is_some() {
-                        current.backend = backend_filter.clone();
-                    }
-                    hw.sync_hardware(&current, false).map(|()| None)
+                    pending.reload_disk = true;
+                    pending.clear_transient = true;
+                    Ok(None)
                 }
                 IpcCommand::ApplyForce => {
-                    transient_override = None;
-                    reload_from_disk = false;
-                    current = settings::load(&config_path);
-                    if backend_filter.is_some() {
-                        current.backend = backend_filter.clone();
-                    }
-                    hw.sync_hardware(&current, true).map(|()| None)
+                    pending.reload_disk = true;
+                    pending.clear_transient = true;
+                    pending.force = true;
+                    Ok(None)
                 }
                 IpcCommand::Rescan => {
-                    hotkeys.rescan();
-                    let effective = transient_override.as_ref().unwrap_or(&current).clone();
-                    hw.sync_hardware(&effective, true).map(|()| None)
+                    pending.rescan_hotkeys = true;
+                    pending.force = true;
+                    Ok(None)
                 }
                 IpcCommand::GetStatus => {
                     let dev_count = hw.manager.as_ref().map(|m| m.devices().len()).unwrap_or(0);
+                    let dev_statuses: Vec<serde_json::Value> = hw
+                        .manager
+                        .as_ref()
+                        .map(|m| {
+                            m.last_statuses()
+                                .iter()
+                                .map(|st| {
+                                    serde_json::json!({
+                                        "device_id": st.device_id,
+                                        "name": st.name,
+                                        "backend": st.backend.id(),
+                                        "ok": st.ok,
+                                        "error": st.error,
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     let status = serde_json::json!({
                         "enabled": current.enabled,
                         "effect": current.effect,
@@ -1191,6 +1699,7 @@ fn run_daemon(
                         "paused": paused,
                         "streaming": hw.needs_stream && !paused,
                         "devices": dev_count,
+                        "device_statuses": dev_statuses,
                         "hotkeys": hotkeys.device_count(),
                     });
                     Ok(Some(status.to_string()))
@@ -1199,26 +1708,15 @@ fn run_daemon(
                     if backend_filter.is_some() {
                         transient.backend = backend_filter.clone();
                     }
-                    let res = hw.sync_hardware(&transient, false);
-                    if res.is_ok() {
-                        transient_override = Some(*transient);
-                    }
-                    res.map(|()| None)
+                    pending.transient = Some(*transient);
+                    pending.reload_disk = false;
+                    pending.clear_transient = false;
+                    Ok(None)
                 }
             });
         }
 
-        if reload_from_disk {
-            transient_override = None;
-            current = settings::load(&config_path);
-            if backend_filter.is_some() {
-                current.backend = backend_filter.clone();
-            }
-            let _ = hw.sync_hardware(&current, false);
-        }
-
         if let Some(action) = hotkeys.drain_ready_pollfds(&pollfds[hotkeys_start..]) {
-            transient_override = None;
             let (new_enabled, new_bright) =
                 apply_brightness_action(current.enabled, current.brightness, action);
             current.enabled = new_enabled;
@@ -1226,7 +1724,31 @@ fn run_daemon(
             let _ = settings::save(&current, &config_path);
             // Drain the inotify event caused by our own save so we don't double-reload
             let _ = inotify.drain_settings_changed();
-            let _ = hw.sync_hardware(&current, false);
+            pending.reload_disk = false;
+            pending.clear_transient = true;
+            pending.transient = None;
+            pending.sync_needed = true;
+        }
+
+        if pending.has_work() {
+            if pending.rescan_hotkeys {
+                hotkeys.rescan();
+            }
+            if pending.clear_transient {
+                transient_override = None;
+            }
+            if pending.reload_disk {
+                transient_override = None;
+                current = settings::load(&config_path);
+                if backend_filter.is_some() {
+                    current.backend = backend_filter.clone();
+                }
+            }
+            if let Some(tr) = pending.transient {
+                transient_override = Some(tr);
+            }
+            let effective = transient_override.as_ref().unwrap_or(&current).clone();
+            let _ = hw.sync_hardware(&effective, pending.force);
         }
     }
 
@@ -1241,32 +1763,46 @@ fn main() {
     if let Some(ref b) = cli.backend {
         current.backend = Some(b.clone());
     }
+    let device_filter = cli.device.as_deref();
 
     match cli.command {
         None | Some(Commands::Status) => {
-            let devs = discover_all(&current);
+            let devs = discover_filtered(&current, device_filter);
             if devs.is_empty() {
                 println!("No RGB controllers detected!");
                 println!("Hint: run 'rrgb check' to inspect HID devices, sysfs LEDs, and OpenRGB.");
             } else {
-                for d in devs {
+                for d in &devs {
                     let perm = if d.writable { "" } else { " [NO WRITE PERM]" };
+                    let state_tag = if !current.is_device_enabled(&d.device_id) {
+                        " [DISABLED]".to_string()
+                    } else {
+                        let scale = current.device_brightness_scale(&d.device_id);
+                        if scale < 0.998 {
+                            format!(" [scale {}%]", (scale * 100.0).round() as i32)
+                        } else {
+                            String::new()
+                        }
+                    };
                     println!(
-                        "Device: [{}] {} ({}) at {}{}",
+                        "Device: [{}] {} ({}) id={} at {}{}{}",
                         d.backend,
                         d.name,
                         d.capabilities.summary(),
+                        d.device_id,
                         d.path.display(),
-                        perm
+                        perm,
+                        state_tag
                     );
                 }
+                print_device_diagnostics(&current, device_filter);
             }
             describe(&current);
             if cli.command.is_none() {
                 println!("\nRun 'rrgb --help' for commands, 'rrgb check' for diagnostics, or 'rrgb preview' for live terminal preview.");
             }
         }
-        Some(Commands::Check) => run_check(&current),
+        Some(Commands::Check) => run_check(&current, device_filter),
         Some(Commands::Effects) => {
             let mut last_cat = "";
             for e in EFFECTS {
@@ -1298,9 +1834,14 @@ fn main() {
         Some(Commands::On) => {
             let prev = current.clone();
             current.enabled = true;
-            if let Err(e) =
-                apply_settings_via_daemon_or_direct(Some(&prev), &current, &config_path, true, true)
-            {
+            if let Err(e) = apply_settings_via_daemon_or_direct(
+                Some(&prev),
+                &current,
+                &config_path,
+                device_filter,
+                true,
+                true,
+            ) {
                 eprintln!("Error applying settings: {}", e);
                 process::exit(1);
             }
@@ -1308,21 +1849,35 @@ fn main() {
         Some(Commands::Off) => {
             let prev = current.clone();
             current.enabled = false;
-            if let Err(e) =
-                apply_settings_via_daemon_or_direct(Some(&prev), &current, &config_path, true, true)
-            {
+            if let Err(e) = apply_settings_via_daemon_or_direct(
+                Some(&prev),
+                &current,
+                &config_path,
+                device_filter,
+                true,
+                true,
+            ) {
                 eprintln!("Error applying settings: {}", e);
                 process::exit(1);
             }
         }
         Some(Commands::Apply { quiet, wait }) => {
-            if ipc::is_daemon_active() && ipc::notify_apply_force().is_ok() {
-                if !quiet {
-                    describe(&current);
+            if device_filter.is_none() {
+                let ipc_res = if cli.backend.is_some() {
+                    ipc::try_notify_apply_transient(&current)
+                } else {
+                    ipc::try_notify_apply_force()
+                };
+                if ipc_res.is_ok() {
+                    if !quiet {
+                        describe(&current);
+                    }
+                    return;
                 }
-                return;
             }
-            if let Err(e) = apply_settings_scoped_cli(None, &current, true, quiet, wait) {
+            if let Err(e) =
+                apply_settings_scoped_cli(None, &current, device_filter, true, quiet, wait)
+            {
                 eprintln!("Error applying settings: {}", e);
                 process::exit(1);
             }
@@ -1332,7 +1887,9 @@ fn main() {
                 if cli.backend.is_some() {
                     latest.backend = cli.backend.clone();
                 }
-                if let Err(e) = apply_settings_scoped_cli(None, &latest, true, quiet, wait) {
+                if let Err(e) =
+                    apply_settings_scoped_cli(None, &latest, device_filter, true, quiet, wait)
+                {
                     if !quiet {
                         eprintln!("Error restoring settings: {}", e);
                     }
@@ -1341,7 +1898,7 @@ fn main() {
             }
         }
         Some(Commands::Daemon { fps }) => {
-            if let Err(e) = run_daemon(fps, cli.backend) {
+            if let Err(e) = run_daemon(fps, cli.backend, cli.device) {
                 eprintln!("Daemon error: {}", e);
                 process::exit(1);
             }
@@ -1354,12 +1911,13 @@ fn main() {
         Some(Commands::Gui) => {
             #[cfg(feature = "gui")]
             {
-                let exit_code = r_rgb::gui::run_gui_with_backend(cli.backend.clone());
+                let exit_code =
+                    r_rgb::gui::run_gui_with_options(cli.backend.clone(), cli.device.clone());
                 process::exit(i32::from(exit_code));
             }
             #[cfg(not(feature = "gui"))]
             {
-                let _ = &cli.backend;
+                let _ = (&cli.backend, &cli.device);
                 eprintln!(
                     "This headless build of rrgb was compiled without the 'gui' feature (GTK4/Libadwaita)."
                 );
@@ -1419,6 +1977,7 @@ fn main() {
                         Some(&prev),
                         &target,
                         &config_path,
+                        device_filter,
                         true,
                         true,
                     ) {
@@ -1440,6 +1999,175 @@ fn main() {
                 }
             }
         }
+        Some(Commands::Device { action }) => match action {
+            DeviceCmd::List => {
+                let devs = discover_filtered(&current, device_filter);
+                if devs.is_empty() {
+                    println!("No RGB devices discovered.");
+                } else {
+                    for d in &devs {
+                        let enabled = current.is_device_enabled(&d.device_id);
+                        let scale = current.device_brightness_scale(&d.device_id);
+                        let perm = if d.writable { "rw" } else { "NO WRITE PERM" };
+                        println!(
+                            "  {:<28} [{}] {} | enabled={} | brightness={}% | {} | {}",
+                            d.device_id,
+                            d.backend,
+                            d.name,
+                            enabled,
+                            (scale * 100.0).round() as i32,
+                            perm,
+                            d.path.display()
+                        );
+                    }
+                    print_device_diagnostics(&current, device_filter);
+                }
+                let mut offline_ids: Vec<&String> = current
+                    .disabled_devices
+                    .iter()
+                    .chain(current.device_overrides.keys())
+                    .filter(|id| !devs.iter().any(|d| &d.device_id == *id))
+                    .collect();
+                offline_ids.sort();
+                offline_ids.dedup();
+                if !offline_ids.is_empty() {
+                    println!("Configured offline overrides:");
+                    for id in offline_ids {
+                        println!(
+                            "  {:<28} enabled={} | brightness={}%",
+                            id,
+                            current.is_device_enabled(id),
+                            (current.device_brightness_scale(id) * 100.0).round() as i32
+                        );
+                    }
+                }
+            }
+            DeviceCmd::Enable { id, save_only } => {
+                let resolved = resolve_device_id(&id, &current);
+                let prev = current.clone();
+                current.set_device_enabled(&resolved, true);
+                if let Some(ov) = current.device_overrides.get(&resolved) {
+                    if ov.enabled && (ov.brightness - 1.0).abs() < 0.005 {
+                        current.device_overrides.remove(&resolved);
+                    }
+                }
+                if save_only {
+                    if let Err(e) = settings::save(&current, &config_path) {
+                        eprintln!("Error saving settings: {}", e);
+                        process::exit(1);
+                    }
+                    println!("Enabled device '{}' (saved).", resolved);
+                    return;
+                }
+                if let Err(e) = apply_settings_via_daemon_or_direct(
+                    Some(&prev),
+                    &current,
+                    &config_path,
+                    device_filter,
+                    true,
+                    true,
+                ) {
+                    eprintln!("Error enabling device '{}': {}", resolved, e);
+                    eprintln!("Tip: pass --save-only to save without an attached device.");
+                    process::exit(1);
+                }
+                println!("Enabled device '{}'.", resolved);
+            }
+            DeviceCmd::Disable { id, save_only } => {
+                let resolved = resolve_device_id(&id, &current);
+                let prev = current.clone();
+                current.set_device_enabled(&resolved, false);
+                if save_only {
+                    if let Err(e) = settings::save(&current, &config_path) {
+                        eprintln!("Error saving settings: {}", e);
+                        process::exit(1);
+                    }
+                    println!("Disabled device '{}' (saved).", resolved);
+                    return;
+                }
+                if let Err(e) = settings::save(&current, &config_path) {
+                    eprintln!("Error saving settings: {}", e);
+                    process::exit(1);
+                }
+                let _ = ipc::try_notify_apply_force();
+                // Turn off the target device cleanly after notifying the daemon to drop it.
+                if let Ok(mut target_mgr) =
+                    BackendManager::load_all_with_device(&prev, Some(&resolved))
+                {
+                    let mut off_settings = prev.clone();
+                    off_settings.enabled = false;
+                    let _ = target_mgr.apply_settings_scoped(None, &off_settings, true);
+                }
+                println!("Disabled device '{}'.", resolved);
+            }
+            DeviceCmd::Brightness {
+                id,
+                value,
+                save_only,
+            } => {
+                let resolved = resolve_device_id(&id, &current);
+                let prev = current.clone();
+                let v_norm = value.trim().to_ascii_lowercase();
+                if v_norm == "reset" {
+                    if current.is_device_enabled(&resolved) {
+                        current.device_overrides.remove(&resolved);
+                    } else {
+                        let ov = current
+                            .device_overrides
+                            .entry(resolved.clone())
+                            .or_default();
+                        ov.brightness = 1.0;
+                    }
+                } else {
+                    let pct: f32 = match v_norm.parse::<f32>() {
+                        Ok(n) if n.is_finite() => n.clamp(0.0, 100.0),
+                        _ => {
+                            eprintln!(
+                                "Invalid device brightness '{}'. Use 0-100 or 'reset'.",
+                                value
+                            );
+                            process::exit(1);
+                        }
+                    };
+                    let enabled = current.is_device_enabled(&resolved);
+                    let ov = current.device_overrides.entry(resolved.clone()).or_insert(
+                        DeviceOverride {
+                            enabled,
+                            brightness: 1.0,
+                        },
+                    );
+                    ov.brightness = pct / 100.0;
+                    if ov.enabled && (ov.brightness - 1.0).abs() < 0.005 {
+                        current.device_overrides.remove(&resolved);
+                    }
+                }
+
+                if save_only {
+                    if let Err(e) = settings::save(&current, &config_path) {
+                        eprintln!("Error saving settings: {}", e);
+                        process::exit(1);
+                    }
+                    println!(
+                        "Device '{}' brightness set to {}% (saved).",
+                        resolved,
+                        (current.device_brightness_scale(&resolved) * 100.0).round() as i32
+                    );
+                    return;
+                }
+                if let Err(e) = apply_settings_via_daemon_or_direct(
+                    Some(&prev),
+                    &current,
+                    &config_path,
+                    device_filter,
+                    false,
+                    true,
+                ) {
+                    eprintln!("Error applying device brightness: {}", e);
+                    eprintln!("Tip: pass --save-only to save without an attached device.");
+                    process::exit(1);
+                }
+            }
+        },
         Some(Commands::Completions { shell }) => {
             let mut cmd = Cli::command();
             let bin_name = cmd.get_name().to_string();
@@ -1584,6 +2312,7 @@ fn main() {
                 Some(&prev),
                 &current,
                 &config_path,
+                device_filter,
                 false,
                 true,
             ) {
@@ -1680,6 +2409,7 @@ fn main() {
                 Some(&prev),
                 &current,
                 &config_path,
+                device_filter,
                 false,
                 true,
             ) {

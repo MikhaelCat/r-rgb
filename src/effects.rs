@@ -23,6 +23,71 @@ pub struct EffectInfo {
     pub uses_direction: bool,
 }
 
+impl EffectInfo {
+    pub fn uses_wave_size(&self) -> bool {
+        self.uses_direction
+            || matches!(
+                self.id,
+                "solar" | "supernova" | "eclipse" | "sonar" | "void"
+            )
+    }
+
+    pub fn palette_preview(&self) -> [(u8, u8, u8); 3] {
+        match self.id {
+            "static" => [(0, 255, 0), (0, 220, 40), (0, 255, 0)],
+            "breathing" => [(0, 45, 0), (0, 255, 0), (0, 45, 0)],
+            "spectrum" | "rainbow" => [(255, 0, 0), (0, 255, 0), (0, 100, 255)],
+            "wave" => [(0, 80, 30), (0, 255, 100), (0, 20, 10)],
+            "starlight" => [(10, 15, 30), (0, 255, 180), (255, 255, 255)],
+            "reactive" => [(0, 180, 0), (255, 255, 255), (0, 180, 0)],
+            "cyberpunk" => [(255, 235, 0), (0, 245, 255), (255, 0, 128)],
+            "matrix" => [(0, 40, 10), (0, 255, 70), (140, 255, 160)],
+            "neon" => [(255, 0, 128), (160, 0, 255), (0, 240, 255)],
+            "vaporwave" => [(28, 0, 82), (140, 0, 255), (255, 95, 175)],
+            "glitch" => [(255, 0, 80), (0, 255, 240), (160, 0, 255)],
+            "tron" => [(0, 25, 60), (0, 230, 255), (255, 255, 255)],
+            "quantum" => [(60, 0, 160), (0, 255, 180), (200, 255, 255)],
+            "overclock" => [(255, 0, 10), (255, 120, 0), (255, 255, 255)],
+            "fire" => [(140, 14, 0), (255, 95, 0), (255, 220, 60)],
+            "aurora" => [(0, 255, 120), (0, 210, 255), (130, 0, 255)],
+            "ocean" => [(0, 20, 70), (0, 220, 200), (0, 140, 255)],
+            "magma" => [(20, 0, 0), (255, 60, 0), (255, 200, 20)],
+            "blizzard" => [(0, 60, 160), (130, 230, 255), (255, 255, 255)],
+            "toxic" => [(0, 40, 0), (40, 255, 0), (240, 255, 0)],
+            "sakura" => [(220, 90, 150), (255, 175, 195), (255, 235, 245)],
+            "lightning" => [(8, 12, 34), (140, 210, 255), (255, 255, 255)],
+            "forest" => [(20, 80, 25), (0, 160, 60), (240, 230, 100)],
+            "nebula" => [(50, 0, 180), (240, 0, 160), (230, 220, 255)],
+            "solar" => [(255, 90, 0), (255, 230, 40), (255, 255, 255)],
+            "galaxy" => [(15, 0, 50), (170, 0, 255), (0, 200, 240)],
+            "supernova" => [(180, 0, 255), (255, 255, 255), (255, 120, 0)],
+            "eclipse" => [(4, 2, 12), (255, 185, 20), (255, 250, 225)],
+            "void" => [(25, 0, 50), (180, 0, 255), (0, 190, 255)],
+            "meteor" => [(6, 10, 32), (35, 175, 255), (235, 250, 255)],
+            "sunset" => [(255, 30, 40), (255, 130, 0), (130, 0, 160)],
+            "firefly" => [(10, 25, 5), (180, 255, 20), (240, 255, 120)],
+            "candle" => [(75, 24, 2), (210, 110, 16), (250, 165, 40)],
+            "dusk" => [(20, 30, 80), (130, 80, 180), (200, 180, 255)],
+            "emerald" => [(0, 60, 38), (0, 235, 105), (105, 255, 215)],
+            "amethyst" => [(70, 0, 140), (220, 40, 220), (250, 230, 255)],
+            "golden" => [(255, 120, 90), (255, 205, 70), (255, 240, 190)],
+            "stealth" => [(0, 30, 8), (0, 255, 60), (180, 255, 0)],
+            "police" => [(255, 0, 0), (20, 20, 40), (0, 0, 255)],
+            "pulse" => [(40, 0, 0), (255, 0, 60), (255, 100, 140)],
+            "disco" => [(255, 0, 100), (255, 220, 0), (0, 150, 255)],
+            "siren" => [(30, 15, 0), (255, 140, 0), (255, 220, 80)],
+            "sonar" => [(0, 20, 10), (0, 255, 120), (180, 255, 210)],
+            "lavender" => [(165, 195, 255), (205, 150, 255), (95, 42, 210)],
+            "inferno" => [(210, 0, 15), (255, 48, 0), (255, 235, 140)],
+            "cotton" => [(120, 200, 255), (255, 235, 245), (255, 140, 190)],
+            "citrus" => [(120, 255, 0), (255, 235, 0), (255, 110, 0)],
+            "monochrome" => [(30, 30, 30), (140, 140, 140), (255, 255, 255)],
+            "mirage" => [(255, 175, 50), (200, 100, 20), (0, 230, 210)],
+            _ => [(0, 255, 0), (0, 200, 255), (255, 255, 255)],
+        }
+    }
+}
+
 pub const EFFECTS: &[EffectInfo] = &[
     // --- Classics & Basic (1..7) ---
     EffectInfo {
@@ -549,6 +614,7 @@ pub struct RgbFrame {
     pub zones_3: [(u8, u8, u8); 3],
     pub alc_zones: [(u8, u8, u8); 6],
     pub average: (u8, u8, u8),
+    pub grid_2d: [[(u8, u8, u8); 16]; 6],
 }
 
 impl RgbFrame {
@@ -563,6 +629,7 @@ impl RgbFrame {
             zones_3: [color; 3],
             alc_zones: [color; 6],
             average: color,
+            grid_2d: [[color; 16]; 6],
         }
     }
 
@@ -578,6 +645,31 @@ impl RgbFrame {
         } else {
             self.zones_3[2]
         }
+    }
+
+    /// Sample the fixed 6x16 2D color grid at normalized `(nx, ny)` in `0.0..=1.0`.
+    /// Falls back to `sample_normalized(nx)` when `grid_2d` is all-black on manually constructed frames.
+    pub fn sample_2d(&self, nx: f32, ny: f32) -> (u8, u8, u8) {
+        let nx_c = if nx.is_finite() {
+            nx.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let ny_c = if ny.is_finite() {
+            ny.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let col = ((nx_c * 16.0).floor() as usize).min(15);
+        let row = ((ny_c * 6.0).floor() as usize).min(5);
+        let cell = self.grid_2d[row][col];
+        if cell == BLACK && self.average != BLACK {
+            let all_black = self.grid_2d.iter().all(|r| r.iter().all(|&c| c == BLACK));
+            if all_black {
+                return self.sample_normalized(nx_c);
+            }
+        }
+        cell
     }
 
     /// Perceived luminance in `0.0..=1.0` (Rec. 709) for monochrome keyboard backlights.
@@ -603,6 +695,11 @@ impl RgbFrame {
         for (dst, &src) in out.alc_zones.iter_mut().zip(self.alc_zones.iter()) {
             *dst = scale_color(src, f);
         }
+        for (dst_row, src_row) in out.grid_2d.iter_mut().zip(self.grid_2d.iter()) {
+            for (dst_cell, &src_cell) in dst_row.iter_mut().zip(src_row.iter()) {
+                *dst_cell = scale_color(src_cell, f);
+            }
+        }
         out.average = scale_color(self.average, f);
     }
 
@@ -613,6 +710,7 @@ impl RgbFrame {
             zones_3: [BLACK; 3],
             alc_zones: [BLACK; 6],
             average: BLACK,
+            grid_2d: [[BLACK; 16]; 6],
         };
         self.scale_into(factor, &mut out);
         out
@@ -832,7 +930,243 @@ fn apply_user_wave(scene: &mut Scene, settings: &Settings) {
     }
 }
 
+fn parse_key_override_code(key_str: &str) -> Option<u8> {
+    let trimmed = key_str.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        if !hex.is_empty() && hex.len() <= 2 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return u8::from_str_radix(hex, 16).ok();
+        }
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(code) = trimmed.parse::<u8>() {
+            return Some(code);
+        }
+    }
+    layout::keys()
+        .iter()
+        .find(|k| k.label.eq_ignore_ascii_case(trimmed))
+        .map(|k| k.code)
+}
+
+#[inline]
+fn f32_rgb_to_u8(rgb: (f32, f32, f32)) -> (u8, u8, u8) {
+    (
+        (rgb.0 * 255.0).round().clamp(0.0, 255.0) as u8,
+        (rgb.1 * 255.0).round().clamp(0.0, 255.0) as u8,
+        (rgb.2 * 255.0).round().clamp(0.0, 255.0) as u8,
+    )
+}
+
+#[inline]
+fn sample_palette_f32(palette: &[(f32, f32, f32)], phase: f32, cyclic: bool) -> (f32, f32, f32) {
+    if palette.is_empty() {
+        return (0.0, 0.0, 0.0);
+    }
+    if palette.len() == 1 {
+        return palette[0];
+    }
+    let t = if phase.is_finite() {
+        phase.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let segs = if cyclic {
+        palette.len()
+    } else {
+        palette.len() - 1
+    };
+    let pos = t * segs as f32;
+    let idx0 = (pos.floor() as usize).min(palette.len() - 1);
+    let idx1 = if cyclic {
+        (idx0 + 1) % palette.len()
+    } else {
+        (idx0 + 1).min(palette.len() - 1)
+    };
+    let frac = (pos - idx0 as f32).clamp(0.0, 1.0);
+    let a = palette[idx0];
+    let b = palette[idx1];
+    (
+        a.0 + (b.0 - a.0) * frac,
+        a.1 + (b.1 - a.1) * frac,
+        a.2 + (b.2 - a.2) * frac,
+    )
+}
+
+#[derive(Debug, Clone)]
+pub struct EffectProgram {
+    pub palette: Vec<(f32, f32, f32)>,
+    pub key_overrides: HashMap<u8, (f32, f32, f32)>,
+    pub brightness: f32,
+    pub speed: f32,
+    pub direction: String,
+    pub wave_size: f32,
+    pub effect: String,
+    pub base_scene: Scene,
+    enabled: bool,
+    source_settings: Settings,
+}
+
+impl EffectProgram {
+    pub fn from_settings(settings: &Settings) -> Self {
+        let brightness = if settings.enabled && settings.brightness.is_finite() {
+            settings.brightness.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let speed = if settings.speed.is_finite() {
+            settings.speed.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let wave_size = if settings.wave_size.is_finite() {
+            settings.wave_size.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+
+        let mut palette = Vec::with_capacity(settings.palette.len());
+        for entry in &settings.palette {
+            if let Ok((r, g, b)) = parse_color(entry) {
+                palette.push((r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0));
+            }
+        }
+
+        let mut key_overrides = HashMap::with_capacity(settings.key_overrides.len());
+        for (k, v) in &settings.key_overrides {
+            if let (Some(code), Ok((r, g, b))) = (parse_key_override_code(k), parse_color(v)) {
+                key_overrides.insert(code, (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0));
+            }
+        }
+
+        let base_scene = if settings.enabled && brightness > 0.0 {
+            let mut unscaled = settings.clone();
+            unscaled.brightness = 1.0;
+            build_scene_direct(&unscaled)
+        } else {
+            build_scene_direct(settings)
+        };
+
+        Self {
+            palette,
+            key_overrides,
+            brightness,
+            speed,
+            direction: settings.direction.clone(),
+            wave_size,
+            effect: settings.effect.clone(),
+            base_scene,
+            enabled: settings.enabled,
+            source_settings: settings.clone(),
+        }
+    }
+
+    /// Compile this program into a hardware `Scene` for MCU-offloaded backends (KLC, etc.).
+    /// Produces bit-identical output to the legacy `build_scene(settings)` when `palette` and
+    /// `key_overrides` are empty.
+    pub fn compile_klc_scene(&self) -> Scene {
+        let mut scene = build_scene_direct(&self.source_settings);
+        if !self.enabled || self.brightness <= 0.0 {
+            return scene;
+        }
+
+        if !self.palette.is_empty() {
+            if self.palette.len() == 1 {
+                let mut tuned = self.source_settings.clone();
+                let rgb = f32_rgb_to_u8(self.palette[0]);
+                tuned.color = crate::settings::format_color(rgb);
+                scene = build_scene_direct(&tuned);
+            } else if self.effect == "static" {
+                let mut keys = HashMap::with_capacity(layout::keys().len() + 4);
+                for k in layout::keys() {
+                    let (nx, _) = layout::normalized_center(k);
+                    let col = sample_palette_f32(&self.palette, nx, false);
+                    let scaled = scale_color(f32_rgb_to_u8(col), self.brightness);
+                    keys.insert(
+                        k.code,
+                        Key {
+                            color: scaled,
+                            mode: protocol::MODE_STATIC,
+                            ..Default::default()
+                        },
+                    );
+                }
+                scene = Scene {
+                    effects: HashMap::new(),
+                    keys,
+                    alc_keys: [Key::default(); 6],
+                };
+                populate_alc_zones(&mut scene);
+            } else {
+                let p = period(self.speed, 12.0, 2.0);
+                let max_stops = protocol::MAX_TRANSITIONS.min(self.palette.len());
+                let step = units(p / max_stops.max(1) as f32);
+                let scaled_stops: Vec<(u8, u8, u8)> = self.palette[..max_stops]
+                    .iter()
+                    .map(|&c| scale_color(f32_rgb_to_u8(c), self.brightness))
+                    .collect();
+                let start = scaled_stops[0];
+                let mut frames: Vec<((u8, u8, u8), u16)> =
+                    scaled_stops[1..].iter().map(|&c| (c, step)).collect();
+                if frames.len() < protocol::MAX_TRANSITIONS {
+                    frames.push((start, step));
+                }
+                let (transitions, _) = fade(start, &frames);
+                let uses_dir = EFFECTS
+                    .iter()
+                    .find(|e| e.id == self.effect)
+                    .map(|e| e.uses_direction)
+                    .unwrap_or(false);
+                let wave = if uses_dir {
+                    Some(get_wave(&self.source_settings))
+                } else {
+                    None
+                };
+                let mut effects = HashMap::new();
+                effects.insert(0, Effect::new(start, transitions, wave));
+                let keys = all_keys_matching(|| Key {
+                    mode: MODE_EFFECT,
+                    effect: 0,
+                    ..Default::default()
+                });
+                scene = Scene {
+                    effects,
+                    keys,
+                    alc_keys: [Key::default(); 6],
+                };
+                populate_alc_zones(&mut scene);
+            }
+        }
+
+        if !self.key_overrides.is_empty() {
+            for (&code, &rgb) in &self.key_overrides {
+                let scaled = scale_color(f32_rgb_to_u8(rgb), self.brightness);
+                scene.keys.insert(
+                    code,
+                    Key {
+                        color: scaled,
+                        mode: protocol::MODE_STATIC,
+                        ..Default::default()
+                    },
+                );
+            }
+            populate_alc_zones(&mut scene);
+        }
+
+        scene
+    }
+}
+
 pub fn build_scene(settings: &Settings) -> Scene {
+    EffectProgram::from_settings(settings).compile_klc_scene()
+}
+
+fn build_scene_direct(settings: &Settings) -> Scene {
     let mut scene = build_scene_inner(settings);
     if settings.enabled {
         apply_user_wave(&mut scene, settings);
@@ -2652,6 +2986,14 @@ pub struct Simulator {
     key_color: [(u8, u8, u8); 256],
     alc_keys: [Key; 6],
     alc_delays: [f32; 6],
+    has_program: bool,
+    brightness_mul: f32,
+    palette: Vec<(f32, f32, f32)>,
+    key_overrides: [Option<(f32, f32, f32)>; 256],
+    key_phases: [f32; 256],
+    alc_phases: [f32; 6],
+    program_effect: String,
+    program_speed: f32,
 }
 
 impl Simulator {
@@ -2730,10 +3072,14 @@ impl Simulator {
         }
 
         let mut alc_delays = [0.0f32; 6];
-        for zid in 0..6 {
-            if alc_keys[zid].mode == protocol::MODE_EFFECT {
-                if let Some(effect) = scene.effects.get(&alc_keys[zid].effect) {
-                    alc_delays[zid] = Self::calc_delay(&layout::ALC_ZONE_COORDS[zid], effect);
+        for ((delay, alc_key), coord) in alc_delays
+            .iter_mut()
+            .zip(alc_keys.iter())
+            .zip(layout::ALC_ZONE_COORDS.iter())
+        {
+            if alc_key.mode == protocol::MODE_EFFECT {
+                if let Some(effect) = scene.effects.get(&alc_key.effect) {
+                    *delay = Self::calc_delay(coord, effect);
                 }
             }
         }
@@ -2747,7 +3093,63 @@ impl Simulator {
             key_color,
             alc_keys,
             alc_delays,
+            has_program: false,
+            brightness_mul: 1.0,
+            palette: Vec::new(),
+            key_overrides: [None; 256],
+            key_phases: [0.0; 256],
+            alc_phases: [0.0; 6],
+            program_effect: String::new(),
+            program_speed: 0.5,
         }
+    }
+
+    pub fn from_program(program: EffectProgram) -> Self {
+        let mut sim = Self::new(program.base_scene);
+        sim.has_program = true;
+        sim.brightness_mul = if program.enabled {
+            program.brightness.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        sim.palette = program.palette;
+        sim.program_effect = program.effect;
+        sim.program_speed = program.speed;
+
+        for (code, rgb) in program.key_overrides {
+            sim.key_overrides[code as usize] = Some(rgb);
+        }
+
+        let dir_phase = |kx: f32, ky: f32| -> f32 {
+            let span = (1.0 - program.wave_size.clamp(0.0, 1.0) * 0.6).max(0.25);
+            match program.direction.as_str() {
+                "left" => (1.0 - kx) * span,
+                "down" => ky * span,
+                "up" => (1.0 - ky) * span,
+                "out" => (kx - 0.5).hypot(ky - 0.5) * 1.42 * span,
+                "in" => (1.0 - (kx - 0.5).hypot(ky - 0.5) * 1.42).clamp(0.0, 1.0) * span,
+                _ => kx * span,
+            }
+        };
+
+        for k in layout::keys() {
+            let (kx, ky) = layout::normalized_center(k);
+            sim.key_phases[k.code as usize] = dir_phase(kx, ky);
+        }
+        for (phase, coord) in sim
+            .alc_phases
+            .iter_mut()
+            .zip(layout::ALC_ZONE_COORDS.iter())
+        {
+            let (kx, ky) = layout::normalized_center(coord);
+            *phase = dir_phase(kx, ky);
+        }
+
+        sim
+    }
+
+    pub fn from_settings(settings: &Settings) -> Self {
+        Self::from_program(EffectProgram::from_settings(settings))
     }
 
     fn calc_delay(key: &layout::KeySpec, effect: &Effect) -> f32 {
@@ -2773,6 +3175,39 @@ impl Simulator {
         let phase = dx.hypot(dy) / (length * 4.0);
         let signed_phase = if wave.inward { -phase } else { phase };
         signed_phase * (total as f32)
+    }
+
+    #[inline]
+    fn eval_compiled_f32(ce: &CompiledEffect, delay: f32, seconds: f32) -> (f32, f32, f32) {
+        let units = (seconds / TIME_UNIT) - delay;
+        if !units.is_finite() {
+            return (0.0, 0.0, 0.0);
+        }
+        let total = ce.total as f32;
+        let mut u_f = units.rem_euclid(total);
+        if u_f >= total || !u_f.is_finite() {
+            u_f = 0.0;
+        }
+
+        let inv = 1.0 / (16.0 * 255.0);
+        for &(t0, duration, value, slope) in &ce.segments {
+            let t1 = (t0 as f32) + (duration as f32);
+            if u_f < t1 {
+                let dt_f = (u_f - (t0 as f32)).max(0.0);
+                let r = ((value.0 as f32 + (slope.0 as f32) * dt_f) * inv).clamp(0.0, 1.0);
+                let g = ((value.1 as f32 + (slope.1 as f32) * dt_f) * inv).clamp(0.0, 1.0);
+                let b = ((value.2 as f32 + (slope.2 as f32) * dt_f) * inv).clamp(0.0, 1.0);
+                return (r, g, b);
+            }
+        }
+        if let Some(&(_, _, val, _)) = ce.segments.last() {
+            return (
+                (val.0 as f32 * inv).clamp(0.0, 1.0),
+                (val.1 as f32 * inv).clamp(0.0, 1.0),
+                (val.2 as f32 * inv).clamp(0.0, 1.0),
+            );
+        }
+        (0.0, 0.0, 0.0)
     }
 
     #[inline]
@@ -2813,35 +3248,133 @@ impl Simulator {
     }
 
     #[inline]
+    fn eval_program_color(
+        &self,
+        base_f: (f32, f32, f32),
+        phase_offset: f32,
+        seconds: f32,
+    ) -> (u8, u8, u8) {
+        if self.brightness_mul <= 0.0001 {
+            return BLACK;
+        }
+        let rgb = if !self.palette.is_empty() {
+            if self.palette.len() == 1 {
+                let env = if self.program_effect == "static" {
+                    1.0
+                } else {
+                    base_f.0.max(base_f.1).max(base_f.2)
+                };
+                let p = self.palette[0];
+                (p.0 * env, p.1 * env, p.2 * env)
+            } else if self.program_effect == "static" {
+                sample_palette_f32(&self.palette, phase_offset, false)
+            } else {
+                let p_sec = period(self.program_speed, 10.0, 1.5);
+                let phase = ((seconds / p_sec) - phase_offset).rem_euclid(1.0);
+                let env = match self.program_effect.as_str() {
+                    "breathing" | "pulse" | "starlight" | "firefly" | "blizzard" | "lightning"
+                    | "amethyst" | "meteor" | "candle" => base_f.0.max(base_f.1).max(base_f.2),
+                    _ => 1.0,
+                };
+                let p = sample_palette_f32(&self.palette, phase, true);
+                (p.0 * env, p.1 * env, p.2 * env)
+            }
+        } else {
+            base_f
+        };
+        f32_rgb_to_u8((
+            rgb.0 * self.brightness_mul,
+            rgb.1 * self.brightness_mul,
+            rgb.2 * self.brightness_mul,
+        ))
+    }
+
+    #[inline]
     pub fn color(&self, code: u8, seconds: f32) -> (u8, u8, u8) {
         let idx = code as usize;
         let mode = self.key_mode[idx];
+        if !self.has_program {
+            if mode == 0xFF {
+                return BLACK;
+            }
+            if mode == protocol::MODE_EFFECT {
+                let slot = self.key_slot[idx] as usize;
+                if slot < protocol::MAX_EFFECT_SLOTS {
+                    if let Some(ref ce) = self.compiled_effects[slot] {
+                        return Self::eval_compiled(ce, self.delays[idx], seconds);
+                    }
+                }
+            }
+            return self.key_color[idx];
+        }
+
+        if self.brightness_mul <= 0.0001 {
+            return BLACK;
+        }
+        if let Some((or, og, ob)) = self.key_overrides[idx] {
+            return f32_rgb_to_u8((
+                or * self.brightness_mul,
+                og * self.brightness_mul,
+                ob * self.brightness_mul,
+            ));
+        }
         if mode == 0xFF {
             return BLACK;
         }
-        if mode == protocol::MODE_EFFECT {
+        let base_f = if mode == protocol::MODE_EFFECT {
             let slot = self.key_slot[idx] as usize;
             if slot < protocol::MAX_EFFECT_SLOTS {
                 if let Some(ref ce) = self.compiled_effects[slot] {
-                    return Self::eval_compiled(ce, self.delays[idx], seconds);
+                    Self::eval_compiled_f32(ce, self.delays[idx], seconds)
+                } else {
+                    (0.0, 0.0, 0.0)
                 }
+            } else {
+                (0.0, 0.0, 0.0)
             }
-        }
-        self.key_color[idx]
+        } else {
+            let c = self.key_color[idx];
+            (c.0 as f32 / 255.0, c.1 as f32 / 255.0, c.2 as f32 / 255.0)
+        };
+        self.eval_program_color(base_f, self.key_phases[idx], seconds)
     }
 
     #[inline]
     fn eval_alc_zone(&self, zid: usize, seconds: f32) -> (u8, u8, u8) {
         let k = &self.alc_keys[zid];
-        if k.mode == protocol::MODE_EFFECT {
+        if !self.has_program {
+            if k.mode == protocol::MODE_EFFECT {
+                let slot = k.effect as usize;
+                if slot < protocol::MAX_EFFECT_SLOTS {
+                    if let Some(ref ce) = self.compiled_effects[slot] {
+                        return Self::eval_compiled(ce, self.alc_delays[zid], seconds);
+                    }
+                }
+            }
+            return k.color;
+        }
+        if self.brightness_mul <= 0.0001 {
+            return BLACK;
+        }
+        let base_f = if k.mode == protocol::MODE_EFFECT {
             let slot = k.effect as usize;
             if slot < protocol::MAX_EFFECT_SLOTS {
                 if let Some(ref ce) = self.compiled_effects[slot] {
-                    return Self::eval_compiled(ce, self.alc_delays[zid], seconds);
+                    Self::eval_compiled_f32(ce, self.alc_delays[zid], seconds)
+                } else {
+                    (0.0, 0.0, 0.0)
                 }
+            } else {
+                (0.0, 0.0, 0.0)
             }
-        }
-        k.color
+        } else {
+            (
+                k.color.0 as f32 / 255.0,
+                k.color.1 as f32 / 255.0,
+                k.color.2 as f32 / 255.0,
+            )
+        };
+        self.eval_program_color(base_f, self.alc_phases[zid], seconds)
     }
 
     /// Render the 6 ALC lightbar & logo zone colors at timestamp `seconds` with zero heap allocations.
@@ -2894,6 +3427,13 @@ impl Simulator {
             total_count += 1;
         }
 
+        let table = layout::grid_2d_key_table();
+        for (dst_row, code_row) in out.grid_2d.iter_mut().zip(table.iter()) {
+            for (dst_cell, &code) in dst_row.iter_mut().zip(code_row.iter()) {
+                *dst_cell = self.color(code, seconds);
+            }
+        }
+
         let avg = |s: (u64, u64, u64), c: u64| -> (u8, u8, u8) {
             (
                 s.0.checked_div(c).unwrap_or(0) as u8,
@@ -2918,6 +3458,7 @@ impl Simulator {
             zones_3: [BLACK; 3],
             alc_zones: [BLACK; 6],
             average: BLACK,
+            grid_2d: [[BLACK; 16]; 6],
         };
         self.render_frame_into(seconds, &mut frame);
         frame

@@ -118,6 +118,7 @@ pub fn match_entry(entry: &HidEntry) -> Option<DiscoveredDevice> {
         capabilities,
         writable: entry.writable,
         meta: String::new(),
+        device_id: entry.device_id(),
     })
 }
 
@@ -207,6 +208,26 @@ pub fn runtime_klc_state_path() -> Option<PathBuf> {
     let run_dir = PathBuf::from(format!("/run/user/{}", uid));
     if run_dir.is_dir() {
         Some(run_dir.join("rrgb-klc.state"))
+    } else {
+        None
+    }
+}
+
+/// Per-device runtime KLC state file path (`$XDG_RUNTIME_DIR/rrgb-klc-<hash>.state`,
+/// fallback `/run/user/<uid>/rrgb-klc-<hash>.state`).
+pub fn runtime_klc_state_path_for(dev_path: &Path) -> Option<PathBuf> {
+    let mut hash = FNV_OFFSET;
+    let id = hidraw_dev_identity(dev_path);
+    fnv1a_update(&mut hash, id.as_bytes());
+    let file_name = format!("rrgb-klc-{:016x}.state", hash);
+    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
+        return Some(PathBuf::from(dir).join(file_name));
+    }
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    let run_dir = PathBuf::from(format!("/run/user/{}", uid));
+    if run_dir.is_dir() {
+        Some(run_dir.join(file_name))
     } else {
         None
     }
@@ -333,14 +354,14 @@ pub fn matches_klc_runtime_state_at(
 }
 
 pub fn write_klc_runtime_state(dev_path: &Path, kbd_state_hash: u64) -> io::Result<()> {
-    if let Some(path) = runtime_klc_state_path() {
+    if let Some(path) = runtime_klc_state_path_for(dev_path) {
         write_klc_runtime_state_to(&path, dev_path, kbd_state_hash)?;
     }
     Ok(())
 }
 
 pub fn matches_klc_runtime_state(dev_path: &Path, kbd_state_hash: u64) -> bool {
-    runtime_klc_state_path()
+    runtime_klc_state_path_for(dev_path)
         .map(|path| matches_klc_runtime_state_at(&path, dev_path, kbd_state_hash))
         .unwrap_or(false)
 }

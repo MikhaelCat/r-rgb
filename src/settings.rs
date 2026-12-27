@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -51,6 +52,23 @@ pub const NAMED_COLORS: &[(&str, (u8, u8, u8))] = &[
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DeviceOverride {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_one")]
+    pub brightness: f32,
+}
+
+impl Default for DeviceOverride {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            brightness: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Settings {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -98,6 +116,24 @@ pub struct Settings {
     /// Include non-keyboard RGB devices exposed via OpenRGB (mice, RAM, strips, etc.)
     #[serde(default)]
     pub include_all_openrgb: bool,
+    /// Device IDs disabled by the user
+    #[serde(default)]
+    pub disabled_devices: Vec<String>,
+    /// Per-device enable / brightness overrides keyed by `device_id`
+    #[serde(default)]
+    pub device_overrides: HashMap<String, DeviceOverride>,
+    /// Live audio visualizer mode ("spectrum", "pulse", "wave", "vu")
+    #[serde(default = "default_audio_mode")]
+    pub audio_mode: String,
+    /// Optional multi-stop RGB palette for software/program rendering
+    #[serde(default)]
+    pub palette: Vec<String>,
+    /// Optional per-key color overrides keyed by HID code ("0x1A") or key label ("W")
+    #[serde(default)]
+    pub key_overrides: HashMap<String, String>,
+    /// Optional keyboard layout profile / descriptor ID (e.g. "ansi-full", "ansi-tkl")
+    #[serde(default)]
+    pub layout: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -127,6 +163,9 @@ fn default_openrgb_host() -> String {
 fn default_fps() -> u32 {
     24
 }
+fn default_audio_mode() -> String {
+    "spectrum".to_string()
+}
 
 impl Default for Settings {
     fn default() -> Self {
@@ -150,6 +189,12 @@ impl Default for Settings {
             openrgb_host: default_openrgb_host(),
             fps: default_fps(),
             include_all_openrgb: false,
+            disabled_devices: Vec::new(),
+            device_overrides: HashMap::new(),
+            audio_mode: default_audio_mode(),
+            palette: Vec::new(),
+            key_overrides: HashMap::new(),
+            layout: None,
         }
     }
 }
@@ -212,6 +257,135 @@ impl Settings {
         if self.openrgb_host.trim().is_empty() {
             self.openrgb_host = default_openrgb_host();
         }
+
+        let mut cleaned_disabled = Vec::with_capacity(self.disabled_devices.len());
+        for d in &self.disabled_devices {
+            let trimmed = d.trim();
+            if !trimmed.is_empty() && !cleaned_disabled.iter().any(|x| x == trimmed) {
+                cleaned_disabled.push(trimmed.to_string());
+            }
+        }
+        self.disabled_devices = cleaned_disabled;
+
+        for ov in self.device_overrides.values_mut() {
+            if !ov.brightness.is_finite() {
+                ov.brightness = 1.0;
+            }
+            ov.brightness = ov.brightness.clamp(0.0, 1.0);
+        }
+
+        let mode_lower = self.audio_mode.trim().to_ascii_lowercase();
+        if crate::audio::AUDIO_MODES.contains(&mode_lower.as_str()) {
+            self.audio_mode = mode_lower;
+        } else {
+            self.audio_mode = default_audio_mode();
+        }
+
+        self.palette = self
+            .palette
+            .iter()
+            .filter_map(|c| parse_color(c).ok().map(format_color))
+            .collect();
+
+        let mut cleaned_overrides = HashMap::with_capacity(self.key_overrides.len());
+        for (k, v) in &self.key_overrides {
+            let key = k.trim();
+            if !key.is_empty() {
+                if let Ok(rgb) = parse_color(v) {
+                    cleaned_overrides.insert(key.to_string(), format_color(rgb));
+                }
+            }
+        }
+        self.key_overrides = cleaned_overrides;
+
+        self.layout = self
+            .layout
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+
+    pub fn is_device_enabled(&self, device_id: &str) -> bool {
+        if self.disabled_devices.iter().any(|d| d == device_id) {
+            return false;
+        }
+        self.device_overrides
+            .get(device_id)
+            .map(|ov| ov.enabled)
+            .unwrap_or(true)
+    }
+
+    pub fn device_brightness_scale(&self, device_id: &str) -> f32 {
+        if !self.is_device_enabled(device_id) {
+            return 0.0;
+        }
+        match self.device_overrides.get(device_id) {
+            Some(ov) if ov.brightness.is_finite() => ov.brightness.clamp(0.0, 1.0),
+            Some(_) => 1.0,
+            None => 1.0,
+        }
+    }
+
+    pub fn set_device_enabled(&mut self, device_id: &str, enabled: bool) {
+        let id = device_id.trim();
+        if id.is_empty() {
+            return;
+        }
+        if enabled {
+            self.disabled_devices.retain(|d| d != id);
+        } else if !self.disabled_devices.iter().any(|d| d == id) {
+            self.disabled_devices.push(id.to_string());
+        }
+        if let Some(ov) = self.device_overrides.get_mut(id) {
+            ov.enabled = enabled;
+        }
+    }
+
+    fn normalized_disabled_list(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = self
+            .disabled_devices
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    fn sorted_device_overrides(&self) -> Vec<(&str, bool, i32)> {
+        let mut out: Vec<(&str, bool, i32)> = self
+            .device_overrides
+            .iter()
+            .map(|(id, ov)| {
+                let b = if ov.brightness.is_finite() {
+                    (ov.brightness.clamp(0.0, 1.0) * 1000.0).round() as i32
+                } else {
+                    1000
+                };
+                (id.as_str(), ov.enabled, b)
+            })
+            .collect();
+        out.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        out
+    }
+
+    fn normalized_palette(&self) -> Vec<Result<(u8, u8, u8), &str>> {
+        self.palette
+            .iter()
+            .map(|s| parse_color(s).map_err(|_| s.as_str()))
+            .collect()
+    }
+
+    fn sorted_key_overrides(&self) -> Vec<NormalizedKeyOverride<'_>> {
+        let mut out: Vec<NormalizedKeyOverride<'_>> = self
+            .key_overrides
+            .iter()
+            .map(|(k, v)| (k.as_str(), parse_color(v).map_err(|_| v.as_str())))
+            .collect();
+        out.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        out
     }
 
     /// Returns `true` if two `Settings` produce identical primary keyboard output.
@@ -219,6 +393,8 @@ impl Settings {
         if self.backend != other.backend
             || self.openrgb_host != other.openrgb_host
             || self.include_all_openrgb != other.include_all_openrgb
+            || self.normalized_disabled_list() != other.normalized_disabled_list()
+            || self.sorted_device_overrides() != other.sorted_device_overrides()
         {
             return false;
         }
@@ -256,11 +432,14 @@ impl Settings {
         };
         q_b_self == q_b_other
             && self.effect == other.effect
-            && self.color == other.color
-            && self.highlight == other.highlight
+            && normalized_color_eq(&self.color, &other.color)
+            && normalized_color_eq(&self.highlight, &other.highlight)
             && q_spd_self == q_spd_other
             && self.direction == other.direction
             && q_ws_self == q_ws_other
+            && self.normalized_palette() == other.normalized_palette()
+            && self.sorted_key_overrides() == other.sorted_key_overrides()
+            && self.layout == other.layout
     }
 
     /// Returns `true` if two `Settings` produce identical secondary (lightbar & logo) output.
@@ -268,6 +447,8 @@ impl Settings {
         if self.backend != other.backend
             || self.openrgb_host != other.openrgb_host
             || self.include_all_openrgb != other.include_all_openrgb
+            || self.normalized_disabled_list() != other.normalized_disabled_list()
+            || self.sorted_device_overrides() != other.sorted_device_overrides()
         {
             return false;
         }
@@ -295,7 +476,7 @@ impl Settings {
         if self.independent_zones {
             let self_bar = self.bar_color.as_deref().unwrap_or(&self.color);
             let other_bar = other.bar_color.as_deref().unwrap_or(&other.color);
-            self_bar == other_bar
+            normalized_color_eq(self_bar, other_bar)
         } else {
             let q_spd_self = if self.speed.is_finite() {
                 (self.speed.clamp(0.0, 1.0) * 1000.0).round() as i32
@@ -318,10 +499,11 @@ impl Settings {
                 500
             };
             self.effect == other.effect
-                && self.color == other.color
+                && normalized_color_eq(&self.color, &other.color)
                 && q_spd_self == q_spd_other
                 && self.direction == other.direction
                 && q_ws_self == q_ws_other
+                && self.normalized_palette() == other.normalized_palette()
         }
     }
 
@@ -341,6 +523,14 @@ impl Settings {
             feed_bytes(h, &(s.len() as u32).to_le_bytes());
             feed_bytes(h, s.as_bytes());
         };
+        let feed_color = |h: &mut u64, s: &str| {
+            if let Ok((r, g, b)) = parse_color(s) {
+                feed_bytes(h, &[1, r, g, b]);
+            } else {
+                feed_bytes(h, &[0]);
+                feed_str(h, s);
+            }
+        };
 
         match &self.backend {
             Some(b) => {
@@ -351,6 +541,20 @@ impl Settings {
         }
         feed_str(&mut h, &self.openrgb_host);
         feed_bytes(&mut h, &[self.include_all_openrgb as u8]);
+
+        let disabled = self.normalized_disabled_list();
+        feed_bytes(&mut h, &(disabled.len() as u32).to_le_bytes());
+        for d in disabled {
+            feed_str(&mut h, d);
+        }
+
+        let overrides = self.sorted_device_overrides();
+        feed_bytes(&mut h, &(overrides.len() as u32).to_le_bytes());
+        for (id, enabled, bri) in overrides {
+            feed_str(&mut h, id);
+            feed_bytes(&mut h, &[enabled as u8]);
+            feed_bytes(&mut h, &bri.to_le_bytes());
+        }
 
         let b = self.zoned_brightness().0;
         let on = self.enabled && b > 0.001;
@@ -373,11 +577,37 @@ impl Settings {
 
         feed_bytes(&mut h, &q_b.to_le_bytes());
         feed_str(&mut h, &self.effect);
-        feed_str(&mut h, &self.color);
-        feed_str(&mut h, &self.highlight);
+        feed_color(&mut h, &self.color);
+        feed_color(&mut h, &self.highlight);
         feed_bytes(&mut h, &q_spd.to_le_bytes());
         feed_str(&mut h, &self.direction);
         feed_bytes(&mut h, &q_ws.to_le_bytes());
+
+        feed_bytes(&mut h, &(self.palette.len() as u32).to_le_bytes());
+        for p in &self.palette {
+            feed_color(&mut h, p);
+        }
+
+        let key_ov = self.sorted_key_overrides();
+        feed_bytes(&mut h, &(key_ov.len() as u32).to_le_bytes());
+        for (k, val) in key_ov {
+            feed_str(&mut h, k);
+            match val {
+                Ok((r, g, b)) => feed_bytes(&mut h, &[1, r, g, b]),
+                Err(raw) => {
+                    feed_bytes(&mut h, &[0]);
+                    feed_str(&mut h, raw);
+                }
+            }
+        }
+
+        match &self.layout {
+            Some(l) => {
+                feed_bytes(&mut h, &[1]);
+                feed_str(&mut h, l);
+            }
+            None => feed_bytes(&mut h, &[0]),
+        }
         h
     }
 
@@ -452,6 +682,16 @@ impl Settings {
             bar.color = self.bar_color.clone().unwrap_or_else(|| self.color.clone());
         }
         (kb, bar)
+    }
+}
+
+type NormalizedKeyOverride<'a> = (&'a str, Result<(u8, u8, u8), &'a str>);
+
+fn normalized_color_eq(a: &str, b: &str) -> bool {
+    match (parse_color(a), parse_color(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        (Err(_), Err(_)) => a == b,
+        _ => false,
     }
 }
 
@@ -569,8 +809,25 @@ impl Default for AppData {
     }
 }
 
+impl AppData {
+    pub fn default_language() -> String {
+        let locale = std::env::var("LC_ALL")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var("LANG").ok().filter(|v| !v.is_empty()));
+        if locale
+            .as_deref()
+            .is_some_and(|v| v.trim().to_ascii_lowercase().starts_with("ru"))
+        {
+            "ru".to_string()
+        } else {
+            "en".to_string()
+        }
+    }
+}
+
 fn default_language() -> String {
-    "ru".to_string()
+    AppData::default_language()
 }
 
 pub fn load_app_data<P: AsRef<Path>>(path: P) -> AppData {
@@ -682,9 +939,14 @@ pub fn load<P: AsRef<Path>>(path: P) -> Settings {
 pub fn latest_user_settings() -> Option<Settings> {
     use std::os::unix::fs::MetadataExt;
 
-    let mut home_dirs: Vec<PathBuf> = fs::read_dir("/home")
-        .map(|entries| entries.filter_map(|e| e.ok().map(|e| e.path())).collect())
-        .unwrap_or_default();
+    let mut home_dirs: Vec<PathBuf> = Vec::new();
+    for base in &["/home", "/var/home"] {
+        if let Ok(entries) = fs::read_dir(base) {
+            for e in entries.flatten() {
+                home_dirs.push(e.path());
+            }
+        }
+    }
     home_dirs.push(PathBuf::from("/root"));
 
     let now = std::time::SystemTime::now();
@@ -751,11 +1013,15 @@ pub fn latest_user_settings() -> Option<Settings> {
     newest_settings
 }
 
-fn is_loopback_host(host: &str) -> bool {
+pub fn is_loopback_host(host: &str) -> bool {
     let trimmed = host.trim();
-    trimmed.starts_with("127.0.0.1:")
-        || trimmed.starts_with("[::1]:")
-        || trimmed.starts_with("localhost:")
+    let Some((addr, port_str)) = trimmed.rsplit_once(':') else {
+        return false;
+    };
+    if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+        return false;
+    }
+    addr == "127.0.0.1" || addr == "[::1]" || addr.eq_ignore_ascii_case("localhost")
 }
 
 pub fn save<P: AsRef<Path>>(settings: &Settings, path: P) -> std::io::Result<()> {

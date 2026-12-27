@@ -1,7 +1,8 @@
-//! Logitech G-Series RGB Keyboard backend (VID 0x046D, HID++ 2.0 / RGB Effects).
+//! HID++ 2.0 RGB Keyboard backend (VID 0x046D).
 //!
-//! Strictly matches known Logitech RGB keyboard PIDs (never mice/receivers like M350)
-//! and builds proper 20-byte HID++ long reports (`0x11`).
+//! Strictly matches known RGB keyboard PIDs (never mice/pointers) and builds
+//! 20-byte HID++ long reports (`0x11`) with resolved `dev_idx` for direct USB,
+//! wireless receiver (`0x01..=0x06`), and Bluetooth HID++ links.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -11,33 +12,34 @@ use std::time::Duration;
 
 use crate::backends::{BackendKind, Capabilities, DiscoveredDevice, HidEntry, RgbBackend};
 use crate::effects::{RgbFrame, Scene, Simulator, EFFECTS};
+use crate::layout;
 use crate::settings::{parse_color, Settings};
 
 pub const LOGITECH_VID: u16 = 0x046D;
 pub const HIDPP_LONG_REPORT_ID: u8 = 0x11;
 pub const HIDPP_LONG_LEN: usize = 20;
+pub const HIDPP_FEATURE_PER_KEY: u16 = 0x8081;
 
-/// Verified Logitech G-series RGB keyboard PIDs (VID 0x046D).
+/// Verified HID++ RGB keyboard PIDs (VID 0x046D): `(pid, universal label, is_g213_zone)`.
 pub const SUPPORTED_PIDS: &[(u16, &str, bool)] = &[
-    // (PID, model name, is_g213_zone)
-    (0xC330, "Logitech G410 Atlas Spectrum", false),
-    (0xC331, "Logitech G810 Orion Spectrum", false),
-    (0xC333, "Logitech G610 Orion", false),
-    (0xC335, "Logitech G910 Orion Spectrum", false),
-    (0xC336, "Logitech G213 Prodigy", true),
-    (0xC337, "Logitech G810 Orion Spectrum", false),
-    (0xC338, "Logitech G610 Orion", false),
-    (0xC339, "Logitech G Pro Gaming Keyboard", false),
-    (0xC33A, "Logitech G413 Carbon", false),
-    (0xC33C, "Logitech G513 Carbon", false),
-    (0xC33E, "Logitech G910 Orion Spark", false),
-    (0xC33F, "Logitech G815 LIGHTSYNC", false),
-    (0xC342, "Logitech G512 Carbon", false),
-    (0xC343, "Logitech G915 LIGHTSPEED", false),
-    (0xC345, "Logitech G915 TKL LIGHTSPEED", false),
-    (0xC346, "Logitech G Pro X Keyboard", false),
-    (0xC34B, "Logitech G713 / G715 Aurora", false),
-    (0xC34F, "Logitech G Pro X TKL", false),
+    (0xC330, "HID++ 2.0 TKL Keyboard", false),
+    (0xC331, "HID++ 2.0 RGB Keyboard", false),
+    (0xC333, "HID++ 2.0 RGB Keyboard", false),
+    (0xC335, "HID++ 2.0 RGB Keyboard", false),
+    (0xC336, "5-Zone HID++ Keyboard", true),
+    (0xC337, "HID++ 2.0 RGB Keyboard", false),
+    (0xC338, "HID++ 2.0 RGB Keyboard", false),
+    (0xC339, "HID++ 2.0 TKL Keyboard", false),
+    (0xC33A, "HID++ 2.0 RGB Keyboard", false),
+    (0xC33C, "HID++ 2.0 RGB Keyboard", false),
+    (0xC33E, "HID++ 2.0 RGB Keyboard", false),
+    (0xC33F, "HID++ 2.0 Per-Key Keyboard", false),
+    (0xC342, "HID++ 2.0 RGB Keyboard", false),
+    (0xC343, "Wireless HID++ Keyboard", false),
+    (0xC345, "Wireless HID++ TKL Keyboard", false),
+    (0xC346, "HID++ 2.0 TKL Keyboard", false),
+    (0xC34B, "Wireless HID++ Compact Keyboard", false),
+    (0xC34F, "HID++ 2.0 TKL Keyboard", false),
 ];
 
 /// Build a 20-byte HID++ 2.0 long report.
@@ -116,18 +118,45 @@ pub fn rgb_effect_packet_with_brightness(
     }
 }
 
-/// Build a Logitech G213 5-zone static color packet.
+/// Build a 5-zone HID++ static color packet for `0xFF`.
 pub fn g213_zone_packet(zone: u8, rgb: (u8, u8, u8)) -> [u8; HIDPP_LONG_LEN] {
+    g213_zone_packet_for(0xFF, zone, rgb)
+}
+
+/// Build a 5-zone HID++ static color packet targeting `dev_idx`.
+pub fn g213_zone_packet_for(dev_idx: u8, zone: u8, rgb: (u8, u8, u8)) -> [u8; HIDPP_LONG_LEN] {
     build_hidpp_long(
-        0xFF,
+        dev_idx,
         0x0C,
         0x3A,
         &[zone.clamp(1, 5), 0x01, rgb.0, rgb.1, rgb.2, 0x02],
     )
 }
 
+/// Build a HID++ 2.0 `0x8081` PerKeyLighting batch packet for up to 4 `(key_code, r, g, b)` entries.
+pub fn per_key_batch_packet(
+    dev_idx: u8,
+    feature_idx: u8,
+    entries: &[(u8, (u8, u8, u8))],
+) -> [u8; HIDPP_LONG_LEN] {
+    let mut params = [0u8; 16];
+    for (i, &(code, (r, g, b))) in entries.iter().take(4).enumerate() {
+        let base = i * 4;
+        params[base] = code;
+        params[base + 1] = r;
+        params[base + 2] = g;
+        params[base + 3] = b;
+    }
+    build_hidpp_long(dev_idx, feature_idx, 0x11, &params)
+}
+
+/// Build a HID++ 2.0 `0x8081` PerKeyLighting frame commit packet.
+pub fn per_key_commit_packet(dev_idx: u8, feature_idx: u8) -> [u8; HIDPP_LONG_LEN] {
+    build_hidpp_long(dev_idx, feature_idx, 0x41, &[])
+}
+
 pub fn match_entry(entry: &HidEntry) -> Option<DiscoveredDevice> {
-    if entry.bus != 0x03 || entry.vendor_id != LOGITECH_VID {
+    if entry.vendor_id != LOGITECH_VID {
         return None;
     }
 
@@ -135,14 +164,27 @@ pub fn match_entry(entry: &HidEntry) -> Option<DiscoveredDevice> {
         .iter()
         .find(|&&(p, _, _)| p == entry.product_id)?;
 
-    // Logitech HID++ vendor endpoint is on :1.1 (or :1.2 for keyboards with extra media interface)
-    // Prefer vendor usage pages (0xFF00 / 0xFF43) when descriptor is readable.
+    // Multi-collection vendor usage page check (0xFF00..=0xFFFF)
     let is_vendor_up = entry
-        .primary_usage_page()
-        .map(|up| (0xFF00..=0xFFFF).contains(&up))
-        .unwrap_or(false);
-    if !is_vendor_up && !entry.is_interface(":1.1") && !entry.is_interface(":1.2") {
-        return None;
+        .usage_pairs()
+        .iter()
+        .any(|&(up, _)| (0xFF00..=0xFFFF).contains(&up))
+        || entry
+            .primary_usage_page()
+            .is_some_and(|up| (0xFF00..=0xFFFF).contains(&up));
+
+    match entry.bus {
+        0x03 => {
+            if !is_vendor_up && !entry.is_interface(":1.1") && !entry.is_interface(":1.2") {
+                return None;
+            }
+        }
+        0x05 => {
+            if !entry.report_descriptor.is_empty() && !is_vendor_up {
+                return None;
+            }
+        }
+        _ => return None,
     }
 
     Some(DiscoveredDevice {
@@ -162,6 +204,7 @@ pub fn match_entry(entry: &HidEntry) -> Option<DiscoveredDevice> {
         },
         writable: entry.writable,
         meta: if is_g213 { "g213" } else { "hidpp" }.to_string(),
+        device_id: entry.device_id(),
     })
 }
 
@@ -194,7 +237,9 @@ pub struct LogitechBackend {
     writer: Box<dyn LogitechWriter>,
     info: DiscoveredDevice,
     is_g213: bool,
+    dev_idx: u8,
     rgb_feature_idx: Option<u8>,
+    per_key_feature_idx: Option<u8>,
 }
 
 impl LogitechBackend {
@@ -206,19 +251,27 @@ impl LogitechBackend {
             .custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK)
             .open(&info.path)?;
 
-        let rgb_feature_idx = if !is_g213 {
+        let (dev_idx, rgb_feature_idx, per_key_feature_idx) = if !is_g213 {
             // Probe HID++ 2.0 RGB Effects feature (0x8071 first, then 0x8070)
-            Self::query_feature(&mut file, 0x8071)
-                .or_else(|| Self::query_feature(&mut file, 0x8070))
+            let probed = Self::query_feature(&mut file, 0x8071)
+                .or_else(|| Self::query_feature(&mut file, 0x8070));
+            let (d_idx, feat_idx) = match probed {
+                Some((d, f)) => (d, Some(f)),
+                None => (0xFF, None),
+            };
+            let pk_idx = if info.capabilities.per_key {
+                Self::query_feature_for(&mut file, d_idx, HIDPP_FEATURE_PER_KEY)
+            } else {
+                None
+            };
+            (d_idx, feat_idx, pk_idx)
         } else {
-            None
+            (0xFF, None, None)
         };
-        Ok(Self::with_writer(
-            info,
-            is_g213,
-            rgb_feature_idx,
-            Box::new(file),
-        ))
+        let mut backend = Self::with_writer(info, is_g213, rgb_feature_idx, Box::new(file));
+        backend.dev_idx = dev_idx;
+        backend.per_key_feature_idx = per_key_feature_idx;
+        Ok(backend)
     }
 
     pub fn with_writer(
@@ -231,37 +284,59 @@ impl LogitechBackend {
             writer,
             info,
             is_g213,
+            dev_idx: 0xFF,
             rgb_feature_idx,
+            per_key_feature_idx: None,
         }
     }
 
-    fn query_feature(file: &mut File, feature_id: u16) -> Option<u8> {
+    pub fn set_dev_idx(&mut self, dev_idx: u8) {
+        self.dev_idx = dev_idx;
+    }
+
+    pub fn dev_idx(&self) -> u8 {
+        self.dev_idx
+    }
+
+    pub fn set_per_key_feature_idx(&mut self, idx: Option<u8>) {
+        self.per_key_feature_idx = idx;
+    }
+
+    fn query_feature_for(file: &mut File, dev_idx: u8, feature_id: u16) -> Option<u8> {
+        let mut resp = [0u8; 64];
+        while file.read(&mut resp).is_ok() {}
+        let req = feature_lookup_packet(dev_idx, feature_id);
+        if file.write_all(&req).is_err() {
+            return None;
+        }
+        for _ in 0..4 {
+            thread::sleep(Duration::from_millis(5));
+            if let Ok(n) = file.read(&mut resp) {
+                if n >= 5
+                    && (resp[0] == HIDPP_LONG_REPORT_ID || resp[0] == 0x10)
+                    && resp[1] == dev_idx
+                    && resp[2] == 0x00
+                    && resp[3] == 0x01
+                    && resp[4] != 0
+                {
+                    return Some(resp[4]);
+                }
+                if n >= 4 && resp[1] == dev_idx && (resp[2] == 0xFF || resp[2] == 0x8F) {
+                    break;
+                }
+            }
+        }
+        None
+    }
+
+    fn query_feature(file: &mut File, feature_id: u16) -> Option<(u8, u8)> {
         let mut resp = [0u8; 64];
         // Drain any stale queued reports before sending our feature probe.
         while file.read(&mut resp).is_ok() {}
         // Probe direct USB device index (0xFF), then receiver child indices (0x01..=0x06).
         for dev_idx in [0xFFu8, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06] {
-            let req = feature_lookup_packet(dev_idx, feature_id);
-            if file.write_all(&req).is_err() {
-                continue;
-            }
-            for _ in 0..4 {
-                thread::sleep(Duration::from_millis(5));
-                if let Ok(n) = file.read(&mut resp) {
-                    if n >= 5
-                        && (resp[0] == HIDPP_LONG_REPORT_ID || resp[0] == 0x10)
-                        && resp[1] == dev_idx
-                        && resp[2] == 0x00
-                        && resp[3] == 0x01
-                        && resp[4] != 0
-                    {
-                        return Some(resp[4]);
-                    }
-                    // Reject HID++ error frames explicitly instead of treating them as success.
-                    if n >= 4 && resp[1] == dev_idx && (resp[2] == 0xFF || resp[2] == 0x8F) {
-                        break;
-                    }
-                }
+            if let Some(feat) = Self::query_feature_for(file, dev_idx, feature_id) {
+                return Some((dev_idx, feat));
             }
         }
         None
@@ -313,11 +388,11 @@ impl RgbBackend for LogitechBackend {
             let frame = sim.render_frame(0.0);
             for zone in 1..=5u8 {
                 let c = if settings.enabled {
-                    frame.sample_normalized((zone - 1) as f32 / 4.0)
+                    frame.sample_2d((zone - 1) as f32 / 4.0, 0.5)
                 } else {
                     (0, 0, 0)
                 };
-                self.send(g213_zone_packet(zone, c))?;
+                self.send(g213_zone_packet_for(self.dev_idx, zone, c))?;
             }
             return Ok(());
         }
@@ -374,19 +449,65 @@ impl RgbBackend for LogitechBackend {
         };
 
         self.send(rgb_effect_packet_with_brightness(
-            0xFF, feat, 0x00, eff_code, rgb, speed_ms, bri_pct,
+            self.dev_idx,
+            feat,
+            0x00,
+            eff_code,
+            rgb,
+            speed_ms,
+            bri_pct,
         ))
     }
 
     fn apply_frame(&mut self, frame: &RgbFrame) -> io::Result<()> {
         if self.is_g213 {
             for zone in 1..=5u8 {
-                let c = frame.sample_normalized((zone - 1) as f32 / 4.0);
-                self.send(g213_zone_packet(zone, c))?;
+                let c = frame.sample_2d((zone - 1) as f32 / 4.0, 0.5);
+                self.send(g213_zone_packet_for(self.dev_idx, zone, c))?;
             }
             return Ok(());
         }
+        if self.info.capabilities.per_key {
+            if let Some(pk_feat) = self.per_key_feature_idx {
+                let mut batch = [(0u8, (0u8, 0u8, 0u8)); 4];
+                let mut count = 0usize;
+                for key in layout::keys() {
+                    let (nx, ny) = layout::normalized_center(key);
+                    let color = frame
+                        .keys
+                        .get(&key.code)
+                        .copied()
+                        .unwrap_or_else(|| frame.sample_2d(nx, ny));
+                    batch[count] = (key.code, color);
+                    count += 1;
+                    if count == 4 {
+                        self.send(per_key_batch_packet(self.dev_idx, pk_feat, &batch))?;
+                        count = 0;
+                    }
+                }
+                if count > 0 {
+                    self.send(per_key_batch_packet(self.dev_idx, pk_feat, &batch[..count]))?;
+                }
+                return self.send(per_key_commit_packet(self.dev_idx, pk_feat));
+            }
+        }
         let feat = self.rgb_feature_idx.unwrap_or(0x0E);
-        self.send(rgb_effect_packet(0xFF, feat, 0x00, 1, frame.average, 1000))
+        let zones = self.info.capabilities.zones.max(1);
+        if zones > 1 {
+            for z in 0..zones {
+                let nx = z as f32 / (zones - 1) as f32;
+                let c = frame.sample_2d(nx, 0.5);
+                self.send(rgb_effect_packet(self.dev_idx, feat, z as u8, 1, c, 1000))?;
+            }
+            return Ok(());
+        }
+        self.send(rgb_effect_packet(
+            self.dev_idx,
+            feat,
+            0x00,
+            1,
+            frame.sample_2d(0.5, 0.5),
+            1000,
+        ))
     }
 }

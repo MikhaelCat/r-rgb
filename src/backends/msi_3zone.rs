@@ -67,6 +67,7 @@ pub fn match_entry(entry: &HidEntry) -> Option<DiscoveredDevice> {
         },
         writable: entry.writable,
         meta: String::new(),
+        device_id: entry.device_id(),
     })
 }
 
@@ -132,15 +133,18 @@ impl RgbBackend for Msi3ZoneBackend {
 
         let sim = Simulator::new(scene.clone());
         let frame = sim.render_frame(0.0);
-        self.send(color_packet(1, frame.zones_3[0]))?;
-        self.send(color_packet(2, frame.zones_3[1]))?;
-        self.send(color_packet(3, frame.zones_3[2]))?;
-
         let mode = match settings.effect.as_str() {
             "breathing" | "pulse" => 3,
             "wave" | "rainbow" | "spectrum" => 5,
             _ => 1,
         };
+        if !force && self.last_zones == Some(frame.zones_3) && self.last_mode == Some(mode) {
+            return Ok(());
+        }
+        self.send(color_packet(1, frame.zones_3[0]))?;
+        self.send(color_packet(2, frame.zones_3[1]))?;
+        self.send(color_packet(3, frame.zones_3[2]))?;
+
         self.send(mode_packet(mode))?;
         self.last_zones = Some(frame.zones_3);
         self.last_mode = Some(mode);

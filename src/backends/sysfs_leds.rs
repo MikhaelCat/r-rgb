@@ -128,6 +128,7 @@ pub fn discover() -> Vec<DiscoveredDevice> {
             },
             writable,
             meta: multi_index,
+            device_id: format!("sysfs:{}", name),
         });
     }
 

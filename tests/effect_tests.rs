@@ -578,4 +578,71 @@ mod tests {
         assert_eq!(scratch.alc_zones, expected.alc_zones);
         assert_eq!(scratch.average, expected.average);
     }
+
+    #[test]
+    fn test_effect_program_palette_key_overrides_and_low_brightness() {
+        use r_rgb::effects::EffectProgram;
+        use r_rgb::{build_scene, Simulator};
+        use std::collections::HashMap;
+
+        // 1. Empty palette & key_overrides => bit-identical Scene parity with build_scene
+        let base_s = Settings {
+            enabled: true,
+            effect: "rainbow".to_string(),
+            color: "#ff4400".to_string(),
+            speed: 0.6,
+            brightness: 0.75,
+            direction: "right".to_string(),
+            wave_size: 0.5,
+            ..Default::default()
+        };
+        let via_build = build_scene(&base_s);
+        let via_prog = EffectProgram::from_settings(&base_s).compile_klc_scene();
+        assert_eq!(via_build.keys, via_prog.keys);
+        assert_eq!(via_build.alc_keys, via_prog.alc_keys);
+
+        // 2. Multi-stop f32 palette + key_overrides + post-curve 5% brightness ratio accuracy
+        let mut custom_key_map = HashMap::new();
+        custom_key_map.insert("0x04".to_string(), "#ff0000".to_string()); // 'A'
+        custom_key_map.insert("W".to_string(), "#00ff80".to_string());
+        let prog_s = Settings {
+            enabled: true,
+            effect: "wave".to_string(),
+            color: "#ff8000".to_string(),
+            palette: vec!["#ff0000".to_string(), "#0000ff".to_string()],
+            key_overrides: custom_key_map,
+            brightness: 0.05,
+            speed: 0.5,
+            direction: "right".to_string(),
+            wave_size: 0.5,
+            ..Default::default()
+        };
+        let prog = EffectProgram::from_settings(&prog_s);
+        assert_eq!(prog.palette.len(), 2);
+        assert!(prog.key_overrides.contains_key(&0x04));
+        let sim = Simulator::from_program(prog);
+        let frame = sim.render_frame(0.25);
+        // Key 'A' (0x04) override at 5% brightness: ~13, 0, 0 (±2 LSB)
+        let a_col = frame.keys[&0x04];
+        assert!(
+            (a_col.0 as i32 - 13).abs() <= 2 && a_col.1 <= 2 && a_col.2 <= 2,
+            "unexpected overridden 'A' color at 5%: {:?}",
+            a_col
+        );
+        // W key override has dominant green channel and ~half blue channel
+        let w_col = frame.keys[&0x1A];
+        assert!(
+            w_col.1 >= w_col.2 && w_col.1 > 0 && w_col.0 <= 2,
+            "unexpected overridden 'W' color at 5%: {:?}",
+            w_col
+        );
+        // grid_2d populated for non-black frame
+        assert!(frame.grid_2d.iter().flatten().any(|&c| c != (0, 0, 0)));
+
+        // 3. EffectInfo helpers
+        let wave_info = r_rgb::EFFECTS.iter().find(|e| e.id == "wave").unwrap();
+        assert!(wave_info.uses_wave_size());
+        let pal_prev = wave_info.palette_preview();
+        assert_eq!(pal_prev.len(), 3);
+    }
 }

@@ -168,6 +168,7 @@ fn test_sysfs_backend_multicolor_e2e() {
         },
         writable: true,
         meta: "blue green red".to_string(),
+        device_id: "sysfs:mock".to_string(),
     };
 
     let mut backend = SysfsLedBackend::open(dev).unwrap();
@@ -502,6 +503,7 @@ fn test_independent_lightbar_vs_logo_backends_and_streaming() {
         },
         writable: true,
         meta: "red green blue".to_string(),
+        device_id: "sysfs:lightbar".to_string(),
     })
     .unwrap();
 
@@ -520,6 +522,7 @@ fn test_independent_lightbar_vs_logo_backends_and_streaming() {
         },
         writable: true,
         meta: "red green blue".to_string(),
+        device_id: "sysfs:logo".to_string(),
     })
     .unwrap();
 
@@ -600,6 +603,7 @@ fn test_zone_balance_scaling_across_primary_and_secondary_zones() {
         },
         writable: true,
         meta: "red green blue".to_string(),
+        device_id: "sysfs:kbd_backlight".to_string(),
     })
     .unwrap();
     let lb = SysfsLedBackend::open(DiscoveredDevice {
@@ -617,6 +621,7 @@ fn test_zone_balance_scaling_across_primary_and_secondary_zones() {
         },
         writable: true,
         meta: "red green blue".to_string(),
+        device_id: "sysfs:asus::lightbar".to_string(),
     })
     .unwrap();
 
@@ -970,6 +975,7 @@ fn test_standalone_klc_runtime_fingerprint_and_scoped_skip() {
             },
             writable: true,
             meta: String::new(),
+            device_id: "usb:1038:1122:mock".to_string(),
         },
         Box::new(klc_ops.clone()),
     );
@@ -990,6 +996,7 @@ fn test_standalone_klc_runtime_fingerprint_and_scoped_skip() {
             },
             writable: true,
             meta: String::new(),
+            device_id: "usb:1038:1161:mock".to_string(),
         },
         Box::new(alc_ops.clone()),
     );
@@ -1042,6 +1049,7 @@ fn test_cli_brightness_zone_calibration_and_independent_streaming() {
         },
         writable: true,
         meta: "red green blue".to_string(),
+        device_id: "sysfs:asus::lightbar".to_string(),
     })
     .unwrap();
     let mgr = BackendManager::from_backends(vec![Box::new(lb)]);
@@ -1238,4 +1246,204 @@ fn test_ipc_hold_pause_isolated_per_client() {
         paused_after_apply,
         "APPLY from client B must not clear client A's HOLD_PAUSE"
     );
+}
+
+#[test]
+fn test_ipc_single_roundtrip_and_limits() {
+    use r_rgb::ipc::{self, IpcCommand, IpcServer, MAX_LINE_BYTES};
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    // parse_command limits & new commands
+    assert_eq!(ipc::parse_command("PING\n").unwrap(), IpcCommand::Ping);
+    assert_eq!(ipc::parse_command("APPLY\n").unwrap(), IpcCommand::Apply);
+    assert_eq!(
+        ipc::parse_command("APPLY_FORCE\n").unwrap(),
+        IpcCommand::ApplyForce
+    );
+    assert_eq!(ipc::parse_command("RESCAN\n").unwrap(), IpcCommand::Rescan);
+    assert_eq!(
+        ipc::parse_command("GET_STATUS\n").unwrap(),
+        IpcCommand::GetStatus
+    );
+    let oversized = "A".repeat(MAX_LINE_BYTES + 10);
+    assert!(ipc::parse_command(&oversized).is_err());
+
+    let tmp = std::env::temp_dir().join(format!("rrgb_ipc_rt_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let sock_path = tmp.join("rrgb-daemon.sock");
+    let mut server = IpcServer::bind(sock_path.clone()).unwrap();
+
+    let sock_cli = sock_path.clone();
+    let cli = std::thread::spawn(move || {
+        ipc::try_notify_apply_at(&sock_cli).unwrap();
+        ipc::try_notify_apply_force_at(&sock_cli).unwrap();
+        let mut s = r_rgb::settings::Settings {
+            effect: "rainbow".to_string(),
+            ..Default::default()
+        };
+        s.sanitize();
+        ipc::try_notify_apply_transient_at(&sock_cli, &s).unwrap();
+        ipc::notify_rescan_at(&sock_cli).unwrap();
+        let st = ipc::get_status_at(&sock_cli).unwrap();
+        assert!(st.contains("ok"), "status reply: {}", st);
+
+        // Oversized wire line must not panic server
+        let mut raw = UnixStream::connect(&sock_cli).unwrap();
+        raw.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let junk = format!("{}\n", "X".repeat(MAX_LINE_BYTES + 128));
+        let _ = raw.write_all(junk.as_bytes());
+        let mut buf = [0u8; 64];
+        let _ = raw.read(&mut buf);
+    });
+
+    let mut seen = Vec::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut pollfds = Vec::new();
+    while std::time::Instant::now() < deadline {
+        pollfds.clear();
+        pollfds.push(libc::pollfd {
+            fd: server.listener_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        let c_start = pollfds.len();
+        server.append_client_pollfds(&mut pollfds);
+        let ready = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as _, 20) };
+        if ready > 0 {
+            if (pollfds[0].revents & libc::POLLIN) != 0 {
+                server.accept_pending();
+            }
+            if pollfds.len() > c_start {
+                server.process_clients(&pollfds[c_start..], |cmd| {
+                    seen.push(format!("{:?}", cmd).split('(').next().unwrap().to_string());
+                    if matches!(cmd, IpcCommand::GetStatus) {
+                        Ok(Some("{\"ok\":true}".to_string()))
+                    } else {
+                        Ok(None)
+                    }
+                });
+            }
+        }
+        if cli.is_finished() {
+            break;
+        }
+    }
+    cli.join().unwrap();
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert!(seen.contains(&"Apply".to_string()));
+    assert!(seen.contains(&"ApplyForce".to_string()));
+    assert!(seen.contains(&"ApplyTransient".to_string()));
+    assert!(seen.contains(&"Rescan".to_string()));
+    assert!(seen.contains(&"GetStatus".to_string()));
+}
+
+#[test]
+fn test_cli_device_subcommands_and_brightness_edge_cases() {
+    let cfg_dir = std::env::temp_dir().join(format!("rrgb_cli_dev_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let bin = env!("CARGO_BIN_EXE_rrgb");
+    let cfg_file = cfg_dir.join("rrgb").join("settings.json");
+
+    let run = |args: &[&str]| {
+        std::process::Command::new(bin)
+            .env("XDG_CONFIG_HOME", &cfg_dir)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // Disable & scale brightness for a deterministic device ID
+    let out = run(&["device", "disable", "usb:1234:5678:1-2", "--save-only"]);
+    assert!(out.status.success(), "{:?}", out);
+    let s1 = r_rgb::settings::load(&cfg_file);
+    assert!(!s1.is_device_enabled("usb:1234:5678:1-2"));
+
+    let out = run(&[
+        "device",
+        "brightness",
+        "usb:1234:5678:1-2",
+        "40",
+        "--save-only",
+    ]);
+    assert!(out.status.success(), "{:?}", out);
+    let s2 = r_rgb::settings::load(&cfg_file);
+    assert_eq!(s2.device_brightness_scale("usb:1234:5678:1-2"), 0.0); // still disabled
+    assert!((s2.device_overrides["usb:1234:5678:1-2"].brightness - 0.40).abs() < 0.01);
+
+    let out = run(&["device", "enable", "usb:1234:5678:1-2", "--save-only"]);
+    assert!(out.status.success(), "{:?}", out);
+    let s3 = r_rgb::settings::load(&cfg_file);
+    assert!(s3.is_device_enabled("usb:1234:5678:1-2"));
+    assert!((s3.device_brightness_scale("usb:1234:5678:1-2") - 0.40).abs() < 0.01);
+
+    let out = run(&[
+        "device",
+        "brightness",
+        "usb:1234:5678:1-2",
+        "reset",
+        "--save-only",
+    ]);
+    assert!(out.status.success(), "{:?}", out);
+    let s4 = r_rgb::settings::load(&cfg_file);
+    assert!((s4.device_brightness_scale("usb:1234:5678:1-2") - 1.0).abs() < 0.01);
+
+    // Brightness parsing edge cases
+    assert!(run(&["brightness", "max", "--save-only"]).status.success());
+    assert!((r_rgb::settings::load(&cfg_file).brightness - 1.0).abs() < 0.01);
+    assert!(run(&["brightness", "-25", "--save-only"]).status.success());
+    assert!((r_rgb::settings::load(&cfg_file).brightness - 0.75).abs() < 0.01);
+    assert!(run(&["brightness", "+10", "--save-only"]).status.success());
+    assert!((r_rgb::settings::load(&cfg_file).brightness - 0.85).abs() < 0.01);
+    assert!(run(&["brightness", "min", "--save-only"]).status.success());
+    assert!(r_rgb::settings::load(&cfg_file).brightness <= 0.11);
+    assert!(run(&["brightness", "toggle", "--save-only"])
+        .status
+        .success());
+    assert!(!r_rgb::settings::load(&cfg_file).enabled);
+    assert!(run(&["brightness", "toggle", "--save-only"])
+        .status
+        .success());
+    assert!(r_rgb::settings::load(&cfg_file).enabled);
+
+    // Brand-neutral CLI help
+    let help = String::from_utf8_lossy(&run(&["--help"]).stdout).to_lowercase();
+    for brand in [
+        "steelseries",
+        "msi",
+        "razer",
+        "corsair",
+        "logitech",
+        "wooting",
+    ] {
+        assert!(
+            !help.contains(brand),
+            "CLI --help leaked brand name '{}'",
+            brand
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+}
+
+#[test]
+fn test_loopback_and_latest_user_settings_security_filters() {
+    use r_rgb::settings::{is_loopback_host, latest_user_settings};
+
+    assert!(is_loopback_host("127.0.0.1:6742"));
+    assert!(is_loopback_host("[::1]:6742"));
+    assert!(is_loopback_host("localhost:6742"));
+    assert!(is_loopback_host("LOCALHOST:1234"));
+    assert!(!is_loopback_host("0.0.0.0:6742"));
+    assert!(!is_loopback_host("192.168.1.10:6742"));
+    assert!(!is_loopback_host("127.0.0.1"));
+    assert!(!is_loopback_host("127.0.0.1:99999"));
+    assert!(!is_loopback_host("127.0.0.1.evil.com:6742"));
+
+    // Must complete safely without panicking or following untrusted symlinks
+    let _ = latest_user_settings();
 }
